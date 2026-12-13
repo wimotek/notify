@@ -1,0 +1,233 @@
+import React, { useState } from 'react';
+import { Database, HardDrive, ShieldCheck } from 'lucide-react';
+import type { BackupRecord, Locale, SystemConfig, ToastType } from '../types/notify';
+import { getDict } from '../lib/i18n';
+import { apiRequest } from '../lib/api';
+
+interface SystemViewProps {
+  locale: Locale;
+  system: SystemConfig;
+  backups: BackupRecord[];
+  onRefresh: () => Promise<void>;
+  onNotify: (type: ToastType, message: string, detail?: string) => void;
+}
+
+export function SystemView({ locale, system, backups, onRefresh, onNotify }: SystemViewProps) {
+  const t = getDict(locale);
+  const [issuerUrl, setIssuerUrl] = useState(system.issuerUrl);
+  const [redisAddr, setRedisAddr] = useState(system.redisAddr || '');
+  const [retentionDays, setRetentionDays] = useState(String(system.backupRetentionDays));
+  const [intervalHours, setIntervalHours] = useState(String(system.backupIntervalHours));
+  const [saving, setSaving] = useState(false);
+  const [backingUp, setBackingUp] = useState(false);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await apiRequest('/api/system', {
+        method: 'PUT',
+        body: {
+          issuerUrl: issuerUrl.trim(),
+          redisAddr: redisAddr.trim(),
+          cacheDriver: redisAddr.trim() ? 'redis' : 'sql_cache',
+          backupRetentionDays: Math.max(1, Number(retentionDays) || 14),
+          backupIntervalHours: Math.max(1, Number(intervalHours) || 24),
+        },
+      });
+      onNotify('success', 'System architecture settings saved');
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Save failed');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleBackupNow = async () => {
+    setBackingUp(true);
+    try {
+      const res = await apiRequest<{ backup: BackupRecord }>('/api/system/backups', { method: 'POST' });
+      onNotify('success', 'Backup snapshot created', res.backup.filename);
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Backup failed');
+    } finally {
+      setBackingUp(false);
+    }
+  };
+
+  const inputBase =
+    'ergo-input block rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100';
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+          {t.system.title}
+        </h1>
+        <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">{t.system.subtitle}</p>
+      </div>
+
+      {/* Infrastructure summary strip */}
+      <div className="grid gap-4 md:grid-cols-3">
+        <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <Database className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+            <span>{t.system.dbSection}</span>
+          </div>
+          <div className="mt-2 font-mono text-sm font-bold uppercase text-slate-900 dark:text-slate-100">
+            {system.dbDriver}
+          </div>
+          <p className="mt-1 break-all font-mono text-[11px] text-slate-500 dark:text-slate-400">{system.dbDsnMasked}</p>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <HardDrive className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+            <span>{t.system.cacheSection}</span>
+          </div>
+          <div className="mt-2 font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
+            {system.cacheDriver === 'redis' ? `Redis (${system.redisAddr})` : 'SQL Cache (Auto Fallback)'}
+          </div>
+          <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+            OIDC Discovery: <code className="font-mono">/.well-known/openid-configuration</code>
+          </p>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            <span>{t.system.tlsSection}</span>
+          </div>
+          <div className="mt-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {system.tlsMode === 'mounted_certs' ? '/certs:ro Mounted TLS' : 'Self-Signed ECDSA P-256'}
+          </div>
+          <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+            Non-root UID 10001 · /data RW · /certs RO
+          </p>
+        </div>
+      </div>
+
+      {/* Settings Form (ergonomic 70% width inputs) */}
+      <form
+        onSubmit={handleSave}
+        className="space-y-4 rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
+      >
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.system.cacheSection}</h2>
+
+        <div>
+          <label htmlFor="sys-issuer" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            {t.system.issuerUrl}
+          </label>
+          <input
+            id="sys-issuer"
+            type="url"
+            value={issuerUrl}
+            onChange={(e) => setIssuerUrl(e.target.value)}
+            className={`${inputBase} font-mono`}
+          />
+        </div>
+
+        <div>
+          <label htmlFor="sys-redis" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            {t.system.redisAddr}
+          </label>
+          <input
+            id="sys-redis"
+            type="text"
+            value={redisAddr}
+            onChange={(e) => setRedisAddr(e.target.value)}
+            placeholder="127.0.0.1:6379"
+            className={`${inputBase} font-mono`}
+          />
+        </div>
+
+        <div>
+          <label htmlFor="sys-interval" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            {t.system.backupInterval}
+          </label>
+          <input
+            id="sys-interval"
+            type="number"
+            min={1}
+            value={intervalHours}
+            onChange={(e) => setIntervalHours(e.target.value)}
+            className={`${inputBase} font-mono tabular-nums`}
+          />
+        </div>
+
+        <div>
+          <label htmlFor="sys-retention" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            {t.system.backupRetention}
+          </label>
+          <input
+            id="sys-retention"
+            type="number"
+            min={1}
+            value={retentionDays}
+            onChange={(e) => setRetentionDays(e.target.value)}
+            className={`${inputBase} font-mono tabular-nums`}
+          />
+        </div>
+
+        <div className="pt-2">
+          <button
+            type="submit"
+            disabled={saving}
+            className="rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
+          >
+            {saving ? t.common.loading : t.system.saveSettings}
+          </button>
+        </div>
+      </form>
+
+      {/* Backups table */}
+      <section className="rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Database Backup Snapshots</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Retention window: latest {system.backupRetentionDays} days · WAL checkpointed
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={backingUp}
+            onClick={handleBackupNow}
+            className="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+          >
+            {backingUp ? t.common.loading : t.system.runBackup}
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[540px] text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                <th className="px-6 py-3 font-medium">Archive</th>
+                <th className="px-4 py-3 font-medium">Driver</th>
+                <th className="px-4 py-3 text-right font-medium">Size</th>
+                <th className="px-6 py-3 text-right font-medium">Created</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {backups.map((b) => (
+                <tr key={b.id}>
+                  <td className="px-6 py-3 font-mono text-slate-800 dark:text-slate-200">{b.filename}</td>
+                  <td className="px-4 py-3 font-mono uppercase text-slate-600 dark:text-slate-400">{b.dbDriver}</td>
+                  <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                    {(b.sizeBytes / 1024).toFixed(1)} KB
+                  </td>
+                  <td className="px-6 py-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {new Date(b.createdAt).toLocaleString()}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}

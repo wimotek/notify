@@ -1,0 +1,356 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  Bell,
+  FileText,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Moon,
+  Server,
+  Settings,
+  Sun,
+  Terminal,
+  Users,
+  X,
+} from 'lucide-react';
+import type {
+  BackupRecord,
+  DashboardSummary,
+  DeliveryLog,
+  Locale,
+  NotificationChannel,
+  SmtpRelay,
+  SmtpRoutingStrategy,
+  SystemConfig,
+  ThemeMode,
+  ToastItem,
+  ToastType,
+  UserAccount,
+  UserGroup,
+} from './types/notify';
+import { getDict, LOCALE_LABELS } from './lib/i18n';
+import { dismissToastById, enqueueToast } from './lib/toastQueue';
+import { apiRequest, setAuthToken } from './lib/api';
+import { ToastContainer } from './components/ToastContainer';
+import { SetupWizard } from './components/SetupWizard';
+import { LoginView } from './components/LoginView';
+import { DashboardView } from './components/DashboardView';
+import { ChannelsView } from './components/ChannelsView';
+import { SmtpPoolView } from './components/SmtpPoolView';
+import { UsersGroupsView } from './components/UsersGroupsView';
+import { PlaygroundView } from './components/PlaygroundView';
+import { LogsView } from './components/LogsView';
+import { SystemView } from './components/SystemView';
+
+type NavTab = 'dashboard' | 'channels' | 'smtp' | 'users' | 'playground' | 'logs' | 'system';
+
+export default function App() {
+  const [locale, setLocale] = useState<Locale>(() => {
+    const saved = typeof window !== 'undefined' ? window.localStorage.getItem('notify_locale') : null;
+    return saved === 'en-US' || saved === 'ja-JP' || saved === 'zh-CN' ? saved : 'zh-CN';
+  });
+
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = typeof window !== 'undefined' ? window.localStorage.getItem('notify_theme') : null;
+    return saved === 'dark' || saved === 'light' ? saved : 'light';
+  });
+
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [bootLoading, setBootLoading] = useState(true);
+  const [initialized, setInitialized] = useState(false);
+  const [defaultIssuerUrl, setDefaultIssuerUrl] = useState('');
+
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [channels, setChannels] = useState<NotificationChannel[]>([]);
+  const [smtpStrategy, setSmtpStrategy] = useState<SmtpRoutingStrategy>('failover');
+  const [relays, setRelays] = useState<SmtpRelay[]>([]);
+  const [groups, setGroups] = useState<UserGroup[]>([]);
+  const [users, setUsers] = useState<UserAccount[]>([]);
+  const [logs, setLogs] = useState<DeliveryLog[]>([]);
+  const [system, setSystem] = useState<SystemConfig | null>(null);
+  const [backups, setBackups] = useState<BackupRecord[]>([]);
+  const [sendingQuick, setSendingQuick] = useState(false);
+
+  const t = getDict(locale);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
+    window.localStorage.setItem('notify_theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+    window.localStorage.setItem('notify_locale', locale);
+  }, [locale]);
+
+  const toggleTheme = useCallback(() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark')), []);
+
+  const notify = useCallback((type: ToastType, message: string, detail?: string) => {
+    const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => enqueueToast(prev, { id, type, message, detail }));
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => dismissToastById(prev, id));
+  }, []);
+
+  const refreshWorkspace = useCallback(async () => {
+    const [dashRes, chRes, smtpRes, grpRes, usrRes, logRes, sysRes] = await Promise.all([
+      apiRequest<DashboardSummary>('/api/dashboard'),
+      apiRequest<{ channels: NotificationChannel[] }>('/api/channels'),
+      apiRequest<{ strategy: SmtpRoutingStrategy; relays: SmtpRelay[] }>('/api/smtp'),
+      apiRequest<{ groups: UserGroup[] }>('/api/groups'),
+      apiRequest<{ users: UserAccount[] }>('/api/users'),
+      apiRequest<{ logs: DeliveryLog[] }>('/api/logs'),
+      apiRequest<{ system: SystemConfig; backups: BackupRecord[] }>('/api/system'),
+    ]);
+    setSummary(dashRes);
+    setChannels(chRes.channels);
+    setSmtpStrategy(smtpRes.strategy);
+    setRelays(smtpRes.relays);
+    setGroups(grpRes.groups);
+    setUsers(usrRes.users);
+    setLogs(logRes.logs);
+    setSystem(sysRes.system);
+    setBackups(sysRes.backups);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const status = await apiRequest<{ initialized: boolean; issuerUrl: string }>('/api/setup/status');
+        if (cancelled) return;
+        setInitialized(status.initialized);
+        setDefaultIssuerUrl(status.issuerUrl);
+      } catch {
+        // Fallback cleanly
+      } finally {
+        if (!cancelled) setBootLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleAuthenticated = async (payload: { token: string; user: UserAccount; system?: SystemConfig }) => {
+    setAuthToken(payload.token);
+    setInitialized(true);
+    setCurrentUser(payload.user);
+    if (payload.system) setSystem(payload.system);
+    try {
+      await refreshWorkspace();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load workspace');
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore
+    }
+    setAuthToken(null);
+    setCurrentUser(null);
+    setActiveTab('dashboard');
+    notify('info', 'Signed out');
+  };
+
+  const handleQuickTest = async () => {
+    setSendingQuick(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; logs: DeliveryLog[] }>('/api/v1/notify', {
+        method: 'POST',
+        body: {
+          source: 'console',
+          title: 'Notify Health Check & Relay Verification',
+          content: 'Routine dispatch verification executed from Overview dashboard.',
+          priority: 'normal',
+          channels: ['smtp'],
+        },
+      });
+      const relayUsed = res.logs[0]?.smtpRelayUsed;
+      notify('success', 'Quick test delivered', relayUsed ? `Routed via ${relayUsed}` : undefined);
+      await refreshWorkspace();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Quick test failed');
+    } finally {
+      setSendingQuick(false);
+    }
+  };
+
+  if (bootLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500 dark:bg-slate-950 dark:text-slate-400">
+        {t.common.loading}
+      </div>
+    );
+  }
+
+  if (!initialized) {
+    return (
+      <>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        <SetupWizard
+          locale={locale}
+          setLocale={setLocale}
+          theme={theme}
+          toggleTheme={toggleTheme}
+          defaultIssuerUrl={defaultIssuerUrl}
+          onNotify={notify}
+          onComplete={handleAuthenticated}
+        />
+      </>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        <LoginView
+          locale={locale}
+          setLocale={setLocale}
+          theme={theme}
+          toggleTheme={toggleTheme}
+          onNotify={notify}
+          onAuthenticated={handleAuthenticated}
+        />
+      </>
+    );
+  }
+
+  const navItems: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'dashboard', label: t.nav.dashboard, icon: LayoutDashboard },
+    { id: 'channels', label: t.nav.channels, icon: Bell },
+    { id: 'smtp', label: t.nav.smtp, icon: Server },
+    { id: 'users', label: t.nav.users, icon: Users },
+    { id: 'playground', label: t.nav.playground, icon: Terminal },
+    { id: 'logs', label: t.nav.logs, icon: FileText },
+    { id: 'system', label: t.nav.system, icon: Settings },
+  ];
+
+  const activeNavLabel = navItems.find((n) => n.id === activeTab)?.label || t.nav.dashboard;
+
+  return (
+    <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" onClick={() => setMobileMenuOpen(false)} aria-hidden="true" />
+      )}
+
+      <aside
+        aria-label="Primary navigation"
+        className={`fixed inset-y-0 left-0 z-40 flex w-64 shrink-0 flex-col border-r border-slate-200 bg-white transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0 dark:border-slate-800 dark:bg-slate-900 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <Activity className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+            <span className="font-display text-base font-bold tracking-tight whitespace-nowrap">notify</span>
+          </div>
+          <button type="button" aria-label="Close navigation" onClick={() => setMobileMenuOpen(false)} className="rounded p-1 text-slate-500 hover:bg-slate-100 lg:hidden dark:hover:bg-slate-800">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.id);
+                  setMobileMenuOpen(false);
+                }}
+                aria-current={active ? 'page' : undefined}
+                className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-xs font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-blue-600/10 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="border-t border-slate-200 p-4 dark:border-slate-800">
+          <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">{currentUser.displayName}</div>
+          <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">{currentUser.email}</div>
+          <button type="button" onClick={handleLogout} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+            <LogOut className="h-3.5 w-3.5" />
+            {t.common.logout}
+          </button>
+        </div>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur sm:px-6 dark:border-slate-800 dark:bg-slate-900/95">
+          <div className="flex min-w-0 items-center gap-3">
+            <button type="button" aria-label="Open navigation menu" onClick={() => setMobileMenuOpen(true)} className="rounded-md p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800">
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="flex min-w-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <span className="hidden font-medium text-slate-900 sm:inline dark:text-slate-100">notify</span>
+              <span aria-hidden="true" className="hidden sm:inline">/</span>
+              <span className="truncate font-semibold text-slate-900 dark:text-slate-100">{activeNavLabel}</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <select aria-label="Select language" value={locale} onChange={(e) => setLocale(e.target.value as Locale)} className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              {(Object.keys(LOCALE_LABELS) as Locale[]).map((code) => (
+                <option key={code} value={code}>
+                  {LOCALE_LABELS[code]}
+                </option>
+              ))}
+            </select>
+
+            <button type="button" onClick={toggleTheme} aria-label={theme === 'dark' ? t.common.themeLight : t.common.themeDark} className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+          </div>
+        </header>
+
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
+          {activeTab === 'dashboard' && (
+            <DashboardView locale={locale} summary={summary} relays={relays} onNavigate={(tab) => setActiveTab(tab as NavTab)} onQuickTest={handleQuickTest} sendingQuick={sendingQuick} />
+          )}
+          {activeTab === 'channels' && (
+            <ChannelsView locale={locale} channels={channels} onRefresh={refreshWorkspace} onNotify={notify} />
+          )}
+          {activeTab === 'smtp' && (
+            <SmtpPoolView locale={locale} strategy={smtpStrategy} relays={relays} onRefresh={refreshWorkspace} onNotify={notify} />
+          )}
+          {activeTab === 'users' && (
+            <UsersGroupsView locale={locale} groups={groups} users={users} channels={channels} onRefresh={refreshWorkspace} onNotify={notify} />
+          )}
+          {activeTab === 'playground' && (
+            <PlaygroundView locale={locale} onRefresh={refreshWorkspace} onNotify={notify} />
+          )}
+          {activeTab === 'logs' && <LogsView locale={locale} logs={logs} />}
+          {activeTab === 'system' && system && (
+            <SystemView locale={locale} system={system} backups={backups} onRefresh={refreshWorkspace} onNotify={notify} />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
