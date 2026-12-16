@@ -98,12 +98,22 @@ func (d *Database) migrate(ctx context.Context) error {
 			username VARCHAR(128) NOT NULL UNIQUE,
 			email VARCHAR(255) NOT NULL UNIQUE,
 			password_hash VARCHAR(255) NOT NULL,
+			has_local_password BOOLEAN NOT NULL DEFAULT TRUE,
 			role VARCHAR(32) NOT NULL DEFAULT 'member',
 			group_id VARCHAR(64) NOT NULL,
 			api_key_hash VARCHAR(128) NOT NULL,
 			preferred_channels TEXT NOT NULL,
 			status VARCHAR(32) NOT NULL DEFAULT 'active',
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS user_oauth_identities (
+			id VARCHAR(64) PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL,
+			provider VARCHAR(64) NOT NULL,
+			provider_sub VARCHAR(255) NOT NULL,
+			email VARCHAR(255) NOT NULL,
+			linked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(provider, provider_sub)
 		)`,
 		`CREATE TABLE IF NOT EXISTS smtp_relays (
 			id VARCHAR(64) PRIMARY KEY,
@@ -120,6 +130,11 @@ func (d *Database) migrate(ctx context.Context) error {
 			monthly_limit INTEGER NOT NULL DEFAULT 0,
 			used_today INTEGER NOT NULL DEFAULT 0,
 			used_this_month INTEGER NOT NULL DEFAULT 0,
+			daily_reset_hour_utc INTEGER NOT NULL DEFAULT 0,
+			daily_reset_minute_utc INTEGER NOT NULL DEFAULT 0,
+			monthly_reset_day INTEGER NOT NULL DEFAULT 1,
+			last_daily_reset_at TIMESTAMP NULL,
+			last_monthly_reset_at TIMESTAMP NULL,
 			max_retries INTEGER NOT NULL DEFAULT 2,
 			enabled BOOLEAN NOT NULL DEFAULT TRUE
 		)`,

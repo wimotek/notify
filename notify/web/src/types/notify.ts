@@ -14,6 +14,7 @@ export type ChannelType =
   | 'pushplus';
 
 export type SmtpRoutingStrategy = 'failover' | 'weighted_round_robin' | 'least_used';
+
 export type SmtpHealthStatus = 'healthy' | 'degraded' | 'exhausted' | 'disabled';
 
 export interface SmtpRelay {
@@ -34,6 +35,14 @@ export interface SmtpRelay {
   monthlyLimit: number;
   usedToday: number;
   usedThisMonth: number;
+  dailyResetHourUtc: number;
+  dailyResetMinuteUtc: number;
+  monthlyResetDay: number;
+  resetTimezone: string;
+  lastDailyResetAt?: string;
+  lastMonthlyResetAt?: string;
+  nextDailyResetAt?: string;
+  nextMonthlyResetAt?: string;
   maxRetries: number;
   retryBackoffMs: number;
   enabled: boolean;
@@ -74,6 +83,32 @@ export interface UserGroup {
 
 export type UserRole = 'super_admin' | 'admin' | 'member';
 
+export interface OAuthIdentity {
+  id: string;
+  userId: string;
+  provider: string;
+  providerSub: string;
+  email: string;
+  linkedAt: string;
+}
+
+export interface OAuthConfig {
+  issuer: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  redirectUri: string;
+  allowNewUserRegistration: boolean;
+}
+
+export interface PendingOAuthProfile {
+  provider: string;
+  providerSub: string;
+  email: string;
+  name: string;
+  allowNewUserRegistration: boolean;
+  expiresAt: string;
+}
+
 export interface UserAccount {
   id: string;
   username: string;
@@ -86,7 +121,9 @@ export interface UserAccount {
   apiKeyPrefix: string;
   apiKeyMasked: string;
   status: 'active' | 'locked';
-  oidcProvider?: 'local' | 'github' | 'google' | 'wecom';
+  oidcProvider?: 'local' | 'wimotek' | 'github' | 'google' | 'wecom';
+  hasLocalPassword: boolean;
+  oauthIdentities: OAuthIdentity[];
   lastLoginAt?: string;
   createdAt: string;
 }
@@ -144,6 +181,7 @@ export interface SystemConfig {
   redisAddr?: string;
   issuerUrl: string;
   oidcEnabled: boolean;
+  oauth: OAuthConfig;
   socialProviders: {
     github: boolean;
     google: boolean;

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { KeyRound, Lock, Plus, Trash2, Unlock, X } from 'lucide-react';
-import type { ChannelType, Locale, NotificationChannel, ToastType, UserAccount, UserGroup, UserRole } from '../types/notify';
+import { KeyRound, Lock, Plus, Trash2, Unlink, Unlock, X } from 'lucide-react';
+import type { ChannelType, Locale, NotificationChannel, OAuthIdentity, ToastType, UserAccount, UserGroup, UserRole } from '../types/notify';
 import { getChannelLabel, getDict } from '../lib/i18n';
 import { apiRequest, ApiError } from '../lib/api';
 
@@ -166,6 +166,16 @@ export function UsersGroupsView({ locale, groups, users, channels, onRefresh, on
     }
   };
 
+  const handleUnlinkIdentity = async (user: UserAccount, identity: OAuthIdentity) => {
+    try {
+      await apiRequest(`/api/users/${user.id}/identities/${identity.id}`, { method: 'DELETE' });
+      onNotify('warning', `Unlinked ${identity.provider} identity from ${user.username}`);
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof ApiError ? err.message : 'Unable to unlink identity');
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
@@ -312,70 +322,105 @@ export function UsersGroupsView({ locale, groups, users, channels, onRefresh, on
         </div>
       ) : (
         <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          <table className="w-full min-w-[780px] text-left text-xs">
+          <table className="w-full min-w-[860px] text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
                 <th className="px-5 py-3 font-medium whitespace-nowrap">User</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Role / OIDC</th>
+                <th className="px-4 py-3 font-medium whitespace-nowrap">Role</th>
+                <th className="px-4 py-3 font-medium whitespace-nowrap">{t.users.boundIdentities}</th>
                 <th className="px-4 py-3 font-medium whitespace-nowrap">Group</th>
                 <th className="px-4 py-3 font-medium whitespace-nowrap">API Key</th>
                 <th className="px-5 py-3 text-right font-medium whitespace-nowrap">{t.common.actions}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {users.map((u) => (
-                <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                  <td className="px-5 py-3.5">
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      {u.displayName}{' '}
-                      <span className="font-mono font-normal text-slate-500 dark:text-slate-400">@{u.username}</span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">{u.email}</div>
-                  </td>
-                  <td className="px-4 py-3.5 whitespace-nowrap text-slate-700 dark:text-slate-300">
-                    {u.role} · {u.oidcProvider || 'local'}
-                  </td>
-                  <td className="px-4 py-3.5">
-                    <select
-                      aria-label={`Group for ${u.username}`}
-                      value={u.groupId}
-                      onChange={(e) => handleChangeUserGroup(u, e.target.value)}
-                      className="rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-                    >
-                      {groups.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.name}
-                        </option>
-                      ))}
-                    </select>
-                  </td>
-                  <td className="px-4 py-3.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                    {u.apiKeyMasked}
-                  </td>
-                  <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                    <div className="inline-flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleRotateKey(u)}
-                        className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              {users.map((u) => {
+                const identities = u.oauthIdentities || [];
+                const isSoleMethod = !u.hasLocalPassword && identities.length <= 1;
+                return (
+                  <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                    <td className="px-5 py-3.5">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        {u.displayName}{' '}
+                        <span className="font-mono font-normal text-slate-500 dark:text-slate-400">@{u.username}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">{u.email}</div>
+                    </td>
+                    <td className="px-4 py-3.5 whitespace-nowrap font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                      {u.role}
+                    </td>
+                    <td className="px-4 py-3.5">
+                      {identities.length === 0 ? (
+                        <span className="text-[11px] text-slate-400 dark:text-slate-500">{t.users.noOidcBound}</span>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {identities.map((idObj) => (
+                            <div key={idObj.id} className="flex items-center justify-between gap-2 text-[11px]">
+                              <div className="min-w-0">
+                                <span className="font-semibold text-blue-700 dark:text-blue-400">{idObj.provider}</span>{' '}
+                                <span className="font-mono text-slate-600 dark:text-slate-400">{idObj.email}</span>
+                                {isSoleMethod && (
+                                  <span className="ml-1.5 text-[10px] text-amber-600 dark:text-amber-400">
+                                    ({t.users.oidcOnlyGuard})
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleUnlinkIdentity(u, idObj)}
+                                title={isSoleMethod ? t.users.oidcOnlyGuard : t.users.unlink}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:border-rose-300 hover:text-rose-600 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:border-rose-700 dark:hover:text-rose-400"
+                              >
+                                <Unlink className="h-2.5 w-2.5" />
+                                {t.users.unlink}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3.5">
+                      <select
+                        aria-label={`Group for ${u.username}`}
+                        value={u.groupId}
+                        onChange={(e) => handleChangeUserGroup(u, e.target.value)}
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                       >
-                        <KeyRound className="h-3 w-3" />
-                        {t.users.rotateKey}
-                      </button>
-                      {u.role !== 'super_admin' && (
+                        {groups.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.name}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="px-4 py-3.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                      {u.apiKeyMasked}
+                    </td>
+                    <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => handleToggleLock(u)}
+                          onClick={() => handleRotateKey(u)}
                           className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                         >
-                          {u.status === 'active' ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
-                          {u.status === 'active' ? t.users.lock : t.users.unlock}
+                          <KeyRound className="h-3 w-3" />
+                          {t.users.rotateKey}
                         </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        {u.role !== 'super_admin' && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleLock(u)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            {u.status === 'active' ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                            {u.status === 'active' ? t.users.lock : t.users.unlock}
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

@@ -20,6 +20,7 @@ import type {
   DeliveryLog,
   Locale,
   NotificationChannel,
+  PendingOAuthProfile,
   SmtpRelay,
   SmtpRoutingStrategy,
   SystemConfig,
@@ -62,6 +63,7 @@ export default function App() {
   const [defaultIssuerUrl, setDefaultIssuerUrl] = useState('');
 
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [initialPendingOAuth, setInitialPendingOAuth] = useState<PendingOAuthProfile | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -130,6 +132,24 @@ export default function App() {
         if (cancelled) return;
         setInitialized(status.initialized);
         setDefaultIssuerUrl(status.issuerUrl);
+        if (status.initialized) {
+          const authStatus = await apiRequest<{
+            authenticated: boolean;
+            token?: string;
+            user?: UserAccount;
+            system?: SystemConfig;
+            pendingOAuth?: PendingOAuthProfile | null;
+          }>('/api/auth/status');
+          if (cancelled) return;
+          if (authStatus.authenticated && authStatus.token && authStatus.user) {
+            setAuthToken(authStatus.token);
+            setCurrentUser(authStatus.user);
+            if (authStatus.system) setSystem(authStatus.system);
+            await refreshWorkspace();
+          } else if (authStatus.pendingOAuth) {
+            setInitialPendingOAuth(authStatus.pendingOAuth);
+          }
+        }
       } catch {
         // Fallback cleanly
       } finally {
@@ -139,11 +159,12 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshWorkspace]);
 
   const handleAuthenticated = async (payload: { token: string; user: UserAccount; system?: SystemConfig }) => {
     setAuthToken(payload.token);
     setInitialized(true);
+    setInitialPendingOAuth(null);
     setCurrentUser(payload.user);
     if (payload.system) setSystem(payload.system);
     try {
@@ -154,15 +175,21 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    let sloUrl: string | null = null;
     try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
+      const res = await apiRequest<{ ok: boolean; sloUrl?: string | null }>('/api/auth/logout', { method: 'POST' });
+      sloUrl = res.sloUrl || null;
     } catch {
       // ignore
     }
     setAuthToken(null);
     setCurrentUser(null);
+    setInitialPendingOAuth(null);
     setActiveTab('dashboard');
     notify('info', 'Signed out');
+    if (sloUrl && window.top === window.self) {
+      window.location.assign(sloUrl);
+    }
   };
 
   const handleQuickTest = async () => {
@@ -222,6 +249,7 @@ export default function App() {
           setLocale={setLocale}
           theme={theme}
           toggleTheme={toggleTheme}
+          initialPendingOAuth={initialPendingOAuth}
           onNotify={notify}
           onAuthenticated={handleAuthenticated}
         />

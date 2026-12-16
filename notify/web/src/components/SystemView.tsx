@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Database, HardDrive, ShieldCheck } from 'lucide-react';
+import { Copy, Database, HardDrive, KeyRound, ShieldCheck } from 'lucide-react';
 import type { BackupRecord, Locale, SystemConfig, ToastType } from '../types/notify';
 import { getDict } from '../lib/i18n';
 import { apiRequest } from '../lib/api';
@@ -18,7 +18,18 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
   const [redisAddr, setRedisAddr] = useState(system.redisAddr || '');
   const [retentionDays, setRetentionDays] = useState(String(system.backupRetentionDays));
   const [intervalHours, setIntervalHours] = useState(String(system.backupIntervalHours));
+
+  // Strictly the 4 wimotek/OAuth parameters + allowNewUserRegistration switch
+  const [oauthIssuer, setOauthIssuer] = useState(system.oauth?.issuer || 'https://auth.wimotek.com');
+  const [oauthClientId, setOauthClientId] = useState(system.oauth?.clientId || 'wimotek_d56a6c9a7664');
+  const [oauthClientSecret, setOauthClientSecret] = useState('');
+  const [oauthRedirectUri, setOauthRedirectUri] = useState(system.oauth?.redirectUri || '');
+  const [allowNewUserRegistration, setAllowNewUserRegistration] = useState(
+    system.oauth?.allowNewUserRegistration !== false
+  );
+
   const [saving, setSaving] = useState(false);
+  const [savingOAuth, setSavingOAuth] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -41,6 +52,32 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
       onNotify('error', err instanceof Error ? err.message : 'Save failed');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveOAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingOAuth(true);
+    try {
+      await apiRequest('/api/system', {
+        method: 'PUT',
+        body: {
+          oauth: {
+            issuer: oauthIssuer.trim(),
+            clientId: oauthClientId.trim(),
+            clientSecret: oauthClientSecret.trim() || undefined,
+            redirectUri: oauthRedirectUri.trim(),
+            allowNewUserRegistration,
+          },
+        },
+      });
+      setOauthClientSecret('');
+      onNotify('success', 'wimotek/OAuth Unified SSO settings saved');
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to save OAuth settings');
+    } finally {
+      setSavingOAuth(false);
     }
   };
 
@@ -109,7 +146,121 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
         </div>
       </div>
 
-      {/* Settings Form (ergonomic 70% width inputs) */}
+      {/* wimotek/OAuth Unified SSO Configuration — strictly 4 parameters + registration switch */}
+      <form
+        onSubmit={handleSaveOAuth}
+        className="space-y-4 rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex items-center gap-2">
+          <KeyRound className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.system.oauthSection}</h2>
+        </div>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          Auto-discovers authorization, token, userinfo, JWKS, and end-session endpoints via{' '}
+          <code className="font-mono">{oauthIssuer.replace(/\/+$/, '')}/.well-known/openid-configuration</code>.
+        </p>
+
+        <div>
+          <label htmlFor="oauth-issuer" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            OAUTH_ISSUER
+          </label>
+          <input
+            id="oauth-issuer"
+            type="url"
+            value={oauthIssuer}
+            onChange={(e) => setOauthIssuer(e.target.value)}
+            placeholder="https://auth.wimotek.com"
+            className={`${inputBase} font-mono`}
+          />
+        </div>
+
+        <div>
+          <label htmlFor="oauth-client-id" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            OAUTH_CLIENT_ID
+          </label>
+          <input
+            id="oauth-client-id"
+            type="text"
+            value={oauthClientId}
+            onChange={(e) => setOauthClientId(e.target.value)}
+            placeholder="wimotek_d56a6c9a7664"
+            className={`${inputBase} font-mono`}
+          />
+        </div>
+
+        <div>
+          <label htmlFor="oauth-client-secret" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            OAUTH_CLIENT_SECRET{' '}
+            <span className="font-normal text-slate-500 dark:text-slate-400">
+              ({system.oauth?.hasClientSecret ? 'Configured on server — leave blank to keep' : 'Optional / recommended server secret'})
+            </span>
+          </label>
+          <input
+            id="oauth-client-secret"
+            type="password"
+            value={oauthClientSecret}
+            onChange={(e) => setOauthClientSecret(e.target.value)}
+            placeholder={system.oauth?.hasClientSecret ? '••••••••••••••••' : 'Set via Secrets or enter here'}
+            className={`${inputBase} font-mono`}
+          />
+        </div>
+
+        <div>
+          <label htmlFor="oauth-redirect-uri" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            OAUTH_REDIRECT_URI
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              id="oauth-redirect-uri"
+              type="url"
+              value={oauthRedirectUri}
+              onChange={(e) => setOauthRedirectUri(e.target.value)}
+              placeholder="https://your-app.example.com/auth/callback"
+              className={`${inputBase} font-mono`}
+            />
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(oauthRedirectUri);
+                onNotify('info', t.common.copied, oauthRedirectUri);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              {t.common.copy}
+            </button>
+          </div>
+        </div>
+
+        <div className="border-t border-slate-100 pt-4 dark:border-slate-800">
+          <label className="flex items-start gap-2.5 text-xs text-slate-800 dark:text-slate-200">
+            <input
+              type="checkbox"
+              checked={allowNewUserRegistration}
+              onChange={(e) => setAllowNewUserRegistration(e.target.checked)}
+              className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+            />
+            <span>
+              <span className="font-semibold">{t.system.oauthAllowReg}</span>
+              <span className="mt-0.5 block text-[11px] text-slate-500 dark:text-slate-400">
+                {t.system.oauthAllowRegHint}
+              </span>
+            </span>
+          </label>
+        </div>
+
+        <div className="pt-1">
+          <button
+            type="submit"
+            disabled={savingOAuth}
+            className="rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
+          >
+            {savingOAuth ? t.common.loading : t.common.save}
+          </button>
+        </div>
+      </form>
+
+      {/* Cache & Backup Settings Form (ergonomic 70% width inputs) */}
       <form
         onSubmit={handleSave}
         className="space-y-4 rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"

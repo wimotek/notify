@@ -20,24 +20,90 @@ const (
 )
 
 type Relay struct {
-	ID             string
-	Name           string
-	Provider       string // brevo (300/day), mailersend (3000/mo), resend (3000/mo), custom
-	Host           string
-	Port           int
-	Username       string
-	Password       string
-	FromAddress    string
-	TLSMode        string // starttls | smtps | none
-	Priority       int
-	Weight         int
-	DailyLimit     int
-	MonthlyLimit   int
-	UsedToday      int
-	UsedThisMonth  int
-	MaxRetries     int
-	RetryBackoffMs int
-	Enabled        bool
+	ID                  string
+	Name                string
+	Provider            string // brevo (300/day), mailersend (3000/mo), resend (100/day, 3000/mo), custom
+	Host                string
+	Port                int
+	Username            string
+	Password            string
+	FromAddress         string
+	TLSMode             string // starttls | smtps | none
+	Priority            int
+	Weight              int
+	DailyLimit          int
+	MonthlyLimit        int
+	UsedToday           int
+	UsedThisMonth       int
+	DailyResetHourUTC   int // 0-23 (e.g., Resend = 0 => 00:00 UTC / 08:00 Asia/Shanghai)
+	DailyResetMinuteUTC int // 0-59
+	MonthlyResetDay     int // 1-28 UTC
+	LastDailyResetAt    time.Time
+	LastMonthlyResetAt  time.Time
+	MaxRetries          int
+	RetryBackoffMs      int
+	Enabled             bool
+}
+
+func mostRecentDailyResetUTC(now time.Time, hour, minute int) time.Time {
+	u := now.UTC()
+	if hour < 0 || hour > 23 {
+		hour = 0
+	}
+	if minute < 0 || minute > 59 {
+		minute = 0
+	}
+	anchor := time.Date(u.Year(), u.Month(), u.Day(), hour, minute, 0, 0, time.UTC)
+	if !anchor.After(u) {
+		return anchor
+	}
+	return anchor.AddDate(0, 0, -1)
+}
+
+func mostRecentMonthlyResetUTC(now time.Time, day, hour, minute int) time.Time {
+	u := now.UTC()
+	if day < 1 || day > 28 {
+		day = 1
+	}
+	if hour < 0 || hour > 23 {
+		hour = 0
+	}
+	if minute < 0 || minute > 59 {
+		minute = 0
+	}
+	anchor := time.Date(u.Year(), u.Month(), day, hour, minute, 0, 0, time.UTC)
+	if !anchor.After(u) {
+		return anchor
+	}
+	prev := time.Date(u.Year(), u.Month(), 1, hour, minute, 0, 0, time.UTC).AddDate(0, -1, 0)
+	return time.Date(prev.Year(), prev.Month(), day, hour, minute, 0, 0, time.UTC)
+}
+
+// ApplyScheduledResets automatically resets daily and monthly usage counters when UTC boundaries are crossed.
+func (p *Pool) ApplyScheduledResets(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.applyScheduledResetsLocked(now)
+}
+
+func (p *Pool) applyScheduledResetsLocked(now time.Time) {
+	for _, r := range p.relays {
+		recentDaily := mostRecentDailyResetUTC(now, r.DailyResetHourUTC, r.DailyResetMinuteUTC)
+		if r.LastDailyResetAt.IsZero() {
+			r.LastDailyResetAt = recentDaily
+		} else if r.LastDailyResetAt.Before(recentDaily) {
+			r.UsedToday = 0
+			r.LastDailyResetAt = recentDaily
+		}
+
+		recentMonthly := mostRecentMonthlyResetUTC(now, r.MonthlyResetDay, r.DailyResetHourUTC, r.DailyResetMinuteUTC)
+		if r.LastMonthlyResetAt.IsZero() {
+			r.LastMonthlyResetAt = recentMonthly
+		} else if r.LastMonthlyResetAt.Before(recentMonthly) {
+			r.UsedThisMonth = 0
+			r.LastMonthlyResetAt = recentMonthly
+		}
+	}
 }
 
 type Attempt struct {
@@ -120,6 +186,7 @@ func utilization(r *Relay) float64 {
 
 func (p *Pool) Send(ctx context.Context, to, subject, body string) (string, []Attempt, error) {
 	p.mu.Lock()
+	p.applyScheduledResetsLocked(time.Now().UTC())
 	candidates := p.orderedCandidatesLocked()
 	p.cursor++
 	p.mu.Unlock()
