@@ -18,8 +18,6 @@ const PROVIDER_PRESETS = {
     host: 'smtp-relay.brevo.com',
     port: 587,
     tlsMode: 'starttls' as const,
-    dailyLimit: 300,
-    monthlyLimit: 9000,
     dailyResetHourUtc: 0,
     dailyResetMinuteUtc: 0,
     monthlyResetDay: 1,
@@ -28,8 +26,6 @@ const PROVIDER_PRESETS = {
     host: 'smtp.mailersend.net',
     port: 587,
     tlsMode: 'starttls' as const,
-    dailyLimit: 0,
-    monthlyLimit: 3000,
     dailyResetHourUtc: 0,
     dailyResetMinuteUtc: 0,
     monthlyResetDay: 1,
@@ -38,8 +34,6 @@ const PROVIDER_PRESETS = {
     host: 'smtp.resend.com',
     port: 465,
     tlsMode: 'smtps' as const,
-    dailyLimit: 100,
-    monthlyLimit: 3000,
     dailyResetHourUtc: 0,
     dailyResetMinuteUtc: 0,
     monthlyResetDay: 1,
@@ -48,8 +42,6 @@ const PROVIDER_PRESETS = {
     host: 'email-smtp.ap-northeast-1.amazonaws.com',
     port: 587,
     tlsMode: 'starttls' as const,
-    dailyLimit: 50000,
-    monthlyLimit: 0,
     dailyResetHourUtc: 0,
     dailyResetMinuteUtc: 0,
     monthlyResetDay: 1,
@@ -58,8 +50,6 @@ const PROVIDER_PRESETS = {
     host: 'smtp.example.com',
     port: 587,
     tlsMode: 'starttls' as const,
-    dailyLimit: 500,
-    monthlyLimit: 10000,
     dailyResetHourUtc: 0,
     dailyResetMinuteUtc: 0,
     monthlyResetDay: 1,
@@ -95,8 +85,8 @@ export function SmtpPoolView({ locale, strategy, relays, onRefresh, onNotify }: 
   const [fromAddress, setFromAddress] = useState('no-reply@acme-sme.io');
   const [priority, setPriority] = useState('4');
   const [weight, setWeight] = useState('2');
-  const [dailyLimit, setDailyLimit] = useState(String(PROVIDER_PRESETS.resend.dailyLimit));
-  const [monthlyLimit, setMonthlyLimit] = useState(String(PROVIDER_PRESETS.resend.monthlyLimit));
+  const [dailyLimit, setDailyLimit] = useState('0');
+  const [monthlyLimit, setMonthlyLimit] = useState('0');
   const [dailyResetHourUtc, setDailyResetHourUtc] = useState('0');
   const [dailyResetMinuteUtc, setDailyResetMinuteUtc] = useState('0');
   const [monthlyResetDay, setMonthlyResetDay] = useState('1');
@@ -105,6 +95,7 @@ export function SmtpPoolView({ locale, strategy, relays, onRefresh, onNotify }: 
   const [saving, setSaving] = useState(false);
 
   const [editingRelay, setEditingRelay] = useState<SmtpRelay | null>(null);
+  const [editName, setEditName] = useState('');
   const [editDailyLimit, setEditDailyLimit] = useState('0');
   const [editMonthlyLimit, setEditMonthlyLimit] = useState('0');
   const [editHourUtc, setEditHourUtc] = useState('0');
@@ -118,8 +109,6 @@ export function SmtpPoolView({ locale, strategy, relays, onRefresh, onNotify }: 
     const preset = PROVIDER_PRESETS[p];
     setHost(preset.host);
     setPort(String(preset.port));
-    setDailyLimit(String(preset.dailyLimit));
-    setMonthlyLimit(String(preset.monthlyLimit));
     setDailyResetHourUtc(String(preset.dailyResetHourUtc));
     setDailyResetMinuteUtc(String(preset.dailyResetMinuteUtc));
     setMonthlyResetDay(String(preset.monthlyResetDay));
@@ -127,6 +116,7 @@ export function SmtpPoolView({ locale, strategy, relays, onRefresh, onNotify }: 
 
   const openScheduleEditor = (relay: SmtpRelay) => {
     setEditingRelay(relay);
+    setEditName(relay.name);
     setEditDailyLimit(String(relay.dailyLimit));
     setEditMonthlyLimit(String(relay.monthlyLimit));
     setEditHourUtc(String(relay.dailyResetHourUtc ?? 0));
@@ -199,12 +189,17 @@ export function SmtpPoolView({ locale, strategy, relays, onRefresh, onNotify }: 
       setEditError('UTC hour must be 0–23, minute 0–59, and monthly reset day 1–28');
       return;
     }
+    if (!editName.trim()) {
+      setEditError('Relay name is required');
+      return;
+    }
     setEditError(null);
     setEditSaving(true);
     try {
       await apiRequest(`/api/smtp/${editingRelay.id}`, {
         method: 'PUT',
         body: {
+          name: editName.trim(),
           dailyLimit: Math.max(0, Number(editDailyLimit) || 0),
           monthlyLimit: Math.max(0, Number(editMonthlyLimit) || 0),
           dailyResetHourUtc: h,
@@ -215,7 +210,7 @@ export function SmtpPoolView({ locale, strategy, relays, onRefresh, onNotify }: 
       const preview = formatUtcAndBeijingSchedule(h, m);
       onNotify(
         'success',
-        `${editingRelay.name}: auto-reset schedule updated`,
+        `${editName.trim()}: relay quota & schedule updated`,
         `${preview.utc} (${preview.beijing}) · Day ${d}`
       );
       setEditingRelay(null);
@@ -455,6 +450,18 @@ export function SmtpPoolView({ locale, strategy, relays, onRefresh, onNotify }: 
               </button>
             </div>
             <form onSubmit={handleSaveSchedule} className="mt-4 space-y-4">
+              <div>
+                <label htmlFor="edit-relay-name" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Relay Label
+                </label>
+                <input
+                  id="edit-relay-name"
+                  type="text"
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="edit-daily-limit" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -584,10 +591,10 @@ export function SmtpPoolView({ locale, strategy, relays, onRefresh, onNotify }: 
                   onChange={(e) => applyPreset(e.target.value as keyof typeof PROVIDER_PRESETS)}
                   className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 >
-                  <option value="resend">Resend Free (100/day · 3,000/mo · 00:00 UTC)</option>
-                  <option value="brevo">Brevo Free (300/day · 9,000/mo · 00:00 UTC)</option>
-                  <option value="mailersend">MailerSend Free (3,000/mo · Day 1 UTC)</option>
-                  <option value="ses">Amazon SES</option>
+                  <option value="resend">Resend (SMTP Relay)</option>
+                  <option value="brevo">Brevo (SMTP Relay)</option>
+                  <option value="mailersend">MailerSend (SMTP Relay)</option>
+                  <option value="ses">Amazon SES (SMTP Relay)</option>
                   <option value="custom">Custom SMTP Relay</option>
                 </select>
               </div>

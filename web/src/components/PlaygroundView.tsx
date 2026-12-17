@@ -16,7 +16,6 @@ const CHANNEL_OPTIONS: ChannelType[] = [
   'wecom',
   'dingtalk',
   'feishu',
-  'serverchan',
   'telegram',
   'webhook',
   'slack',

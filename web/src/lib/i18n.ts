@@ -45,13 +45,6 @@ export const CHANNEL_META: Record<
     protocol: 'HTTPS Interactive Card',
     hint: 'Feishu group webhook with signature verification',
   },
-  serverchan: {
-    labelZh: 'Server酱 (SCT)',
-    labelEn: 'ServerChan (SCT)',
-    labelJa: 'ServerChan (SCT)',
-    protocol: 'HTTPS SendKey',
-    hint: 'WeChat push via sctapi.ftqq.com Turbo SendKey',
-  },
   telegram: {
     labelZh: 'Telegram 机器人',
     labelEn: 'Telegram Bot',
@@ -180,7 +173,7 @@ const dict = {
     },
     dashboard: {
       title: '运行概览',
-      subtitle: '实时投递总量、渠道覆盖率与 SMTP 免费额度中继池健康态势。',
+      subtitle: '实时投递总量、渠道覆盖率与多节点 SMTP 中继池健康态势。',
       sendQuick: '快速测试推送',
       kpiSent: '累计投递次数',
       kpiRate: '投递成功率',
@@ -199,7 +192,7 @@ const dict = {
     },
     channels: {
       title: '通知渠道管理',
-      subtitle: '统一配置企业微信、钉钉、飞书、Server酱、Telegram、Slack、Bark、Webhook 与 SMTP 池。',
+      subtitle: '统一配置企业微信、钉钉、飞书、Telegram、Slack、Bark、Webhook 与 SMTP 池。',
       addChannel: '新增通知渠道',
       editChannel: '编辑通知渠道',
       name: '渠道名称',
@@ -212,9 +205,9 @@ const dict = {
     },
     smtp: {
       title: 'SMTP 中继与故障转移池',
-      subtitle: '配置 Brevo（300封/天）、MailerSend（3000封/月）、Resend（100封/天 · 3000封/月）自动按 UTC 计划重置额度与故障转移。',
+      subtitle: '自定义多节点 SMTP 中继的发件域名、日/月发送限额与 UTC 自动重置计划，支持随时调整额度与故障自动切换。',
       addRelay: '添加 SMTP 中继',
-      editSchedule: '编辑重置计划',
+      editSchedule: '编辑节点与额度',
       strategyLabel: '路由调度策略',
       strategyFailover: '优先级故障转移 (Failover)',
       strategyWeighted: '加权轮询负载均衡 (Weighted RR)',
@@ -403,7 +396,7 @@ const dict = {
     },
     channels: {
       title: 'Notification Channels',
-      subtitle: 'Configure WeCom, DingTalk, Feishu, ServerChan, Telegram, Slack, Bark, PushPlus, Signed Webhooks, and SMTP Pool.',
+      subtitle: 'Configure WeCom, DingTalk, Feishu, Telegram, Slack, Bark, PushPlus, Signed Webhooks, and SMTP Pool.',
       addChannel: 'Add Channel',
       editChannel: 'Edit Channel',
       name: 'Channel Name',
@@ -416,9 +409,9 @@ const dict = {
     },
     smtp: {
       title: 'SMTP Relay & Failover Pool',
-      subtitle: 'Rotate Brevo (300/day), MailerSend (3,000/mo), and Resend (100/day · 3,000/mo) with automatic UTC quota reset schedules.',
+      subtitle: 'Configure custom daily/monthly sending quotas, verified senders, and UTC reset schedules across your SMTP relays.',
       addRelay: 'Add SMTP Relay',
-      editSchedule: 'Edit Schedule',
+      editSchedule: 'Edit Relay & Quota',
       strategyLabel: 'Routing Strategy',
       strategyFailover: 'Priority Failover',
       strategyWeighted: 'Weighted Round-Robin',
@@ -607,7 +600,7 @@ const dict = {
     },
     channels: {
       title: '通知チャネル管理',
-      subtitle: 'WeCom・DingTalk・Feishu・ServerChan・Telegram・Slack・Bark・Webhook・SMTP を統合管理します。',
+      subtitle: 'WeCom・DingTalk・Feishu・Telegram・Slack・Bark・Webhook・SMTP を統合管理します。',
       addChannel: 'チャネル追加',
       editChannel: 'チャネル編集',
       name: 'チャネル名',
@@ -620,9 +613,9 @@ const dict = {
     },
     smtp: {
       title: 'SMTP リレー・フェイルオーバープール',
-      subtitle: 'Brevo（300通/日）・MailerSend（3000通/月）・Resend（100通/日・3000通/月）の UTC 自動リセットと切替を行います。',
+      subtitle: '各 SMTP リレーの送信枠（日次・月次）、送信元アドレス、UTC リセット予定を柔軟に管理します。',
       addRelay: 'SMTP リレー追加',
-      editSchedule: 'リセット予定編集',
+      editSchedule: 'ノード・枠を編集',
       strategyLabel: 'ルーティング戦略',
       strategyFailover: '優先度フェイルオーバー',
       strategyWeighted: '重み付けラウンドロビン',

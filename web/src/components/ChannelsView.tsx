@@ -16,7 +16,6 @@ const ALL_TYPES: ChannelType[] = [
   'wecom',
   'dingtalk',
   'feishu',
-  'serverchan',
   'telegram',
   'webhook',
   'slack',
@@ -79,11 +78,9 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
           ? 'url'
           : type === 'telegram'
             ? 'chatId'
-            : type === 'serverchan'
-              ? 'endpoint'
-              : type === 'bark'
-                ? 'serverUrl'
-                : 'webhookUrl';
+            : type === 'bark'
+              ? 'serverUrl'
+              : 'webhookUrl';
       const body = {
         name: name.trim(),
         type,

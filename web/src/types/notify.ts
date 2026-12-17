@@ -7,7 +7,6 @@ export type ChannelType =
   | 'wecom'
   | 'dingtalk'
   | 'feishu'
-  | 'serverchan'
   | 'telegram'
   | 'slack'
   | 'bark'

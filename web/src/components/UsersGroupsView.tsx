@@ -19,7 +19,6 @@ const CHANNEL_TYPES: ChannelType[] = [
   'wecom',
   'dingtalk',
   'feishu',
-  'serverchan',
   'telegram',
   'slack',
   'bark',
