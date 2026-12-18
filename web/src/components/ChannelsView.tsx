@@ -1,7 +1,15 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Edit3, Plus, Send, Trash2, X } from 'lucide-react';
+import { CheckCircle2, Edit3, Info, Plus, Send, Trash2, X } from 'lucide-react';
 import type { ChannelType, Locale, NotificationChannel, ToastType } from '../types/notify';
 import { CHANNEL_META, getChannelLabel, getDict } from '../lib/i18n';
+import {
+  buildDefaultFieldValues,
+  getChannelSchema,
+  getFieldLabel,
+  getSchemaGuide,
+  hydrateFieldValuesFromConfig,
+  validateChannelForm,
+} from '../lib/channelSchemas';
 import { apiRequest, ApiError } from '../lib/api';
 
 interface ChannelsViewProps {
@@ -12,37 +20,41 @@ interface ChannelsViewProps {
 }
 
 const ALL_TYPES: ChannelType[] = [
-  'smtp',
   'wecom',
   'dingtalk',
   'feishu',
   'telegram',
-  'webhook',
   'slack',
   'bark',
   'pushplus',
+  'webhook',
+  'smtp',
+  'webpush',
 ];
 
 export function ChannelsView({ locale, channels, onRefresh, onNotify }: ChannelsViewProps) {
   const t = getDict(locale);
+  const isZh = locale === 'zh-CN';
   const [filterType, setFilterType] = useState<'all' | 'enabled' | 'disabled'>('all');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<NotificationChannel | null>(null);
 
   const [name, setName] = useState('');
   const [type, setType] = useState<ChannelType>('wecom');
-  const [endpoint, setEndpoint] = useState('');
+  const [fieldValues, setFieldValues] = useState<Record<string, string>>(() => buildDefaultFieldValues('wecom'));
   const [secretValue, setSecretValue] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [isDefault, setIsDefault] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const activeSchema = getChannelSchema(type);
+
   const openCreate = () => {
     setEditing(null);
     setName('');
     setType('wecom');
-    setEndpoint('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=');
+    setFieldValues(buildDefaultFieldValues('wecom'));
     setSecretValue('');
     setEnabled(true);
     setIsDefault(false);
@@ -54,9 +66,7 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
     setEditing(ch);
     setName(ch.name);
     setType(ch.type);
-    setEndpoint(
-      ch.config.webhookUrl || ch.config.url || ch.config.endpoint || ch.config.serverUrl || ch.config.chatId || ''
-    );
+    setFieldValues(hydrateFieldValuesFromConfig(ch.type, ch.config));
     setSecretValue('');
     setEnabled(ch.enabled);
     setIsDefault(ch.isDefault);
@@ -64,37 +74,51 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
     setModalOpen(true);
   };
 
+  const handleTypeChange = (nextType: ChannelType) => {
+    setType(nextType);
+    setFieldValues(buildDefaultFieldValues(nextType));
+    setSecretValue('');
+    setFormError(null);
+  };
+
+  const handleFieldChange = (key: string, value: string) => {
+    setFieldValues((prev) => ({ ...prev, [key]: value }));
+    if (formError) setFormError(null);
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) {
-      setFormError('Channel name is required');
+    const check = validateChannelForm({
+      type,
+      name,
+      values: fieldValues,
+      secretValue,
+      isEditing: Boolean(editing),
+      hasExistingSecret: Boolean(editing?.hasSecret),
+      locale,
+    });
+    if (!check.valid) {
+      setFormError(check.error || 'Validation failed');
       return;
     }
+
     setFormError(null);
     setSaving(true);
     try {
-      const configKey =
-        type === 'webhook'
-          ? 'url'
-          : type === 'telegram'
-            ? 'chatId'
-            : type === 'bark'
-              ? 'serverUrl'
-              : 'webhookUrl';
       const body = {
         name: name.trim(),
         type,
         enabled,
         isDefault,
-        config: endpoint.trim() ? { [configKey]: endpoint.trim() } : {},
-        secretValue: secretValue.trim() || undefined,
+        config: check.config,
+        secretValue: activeSchema.secret && secretValue.trim() ? secretValue.trim() : undefined,
       };
       if (editing) {
         await apiRequest(`/api/channels/${editing.id}`, { method: 'PUT', body });
-        onNotify('success', `Channel "${name.trim()}" updated`);
+        onNotify('success', isZh ? `已更新渠道「${name.trim()}」` : `Channel "${name.trim()}" updated`);
       } else {
         await apiRequest('/api/channels', { method: 'POST', body });
-        onNotify('success', `Channel "${name.trim()}" created`);
+        onNotify('success', isZh ? `已创建渠道「${name.trim()}」` : `Channel "${name.trim()}" created`);
       }
       setModalOpen(false);
       await onRefresh();
@@ -133,14 +157,15 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
   const handleDelete = async (ch: NotificationChannel) => {
     try {
       await apiRequest(`/api/channels/${ch.id}`, { method: 'DELETE' });
-      onNotify('warning', `Deleted channel "${ch.name}"`);
+      onNotify('warning', isZh ? `已删除渠道「${ch.name}」` : `Deleted channel "${ch.name}"`);
       await onRefresh();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Delete failed');
     }
   };
 
-  const visible = channels.filter((c) => {
+  const safeChannels = Array.isArray(channels) ? channels : [];
+  const visible = safeChannels.filter((c) => {
     if (filterType === 'enabled') return c.enabled;
     if (filterType === 'disabled') return !c.enabled;
     return true;
@@ -198,13 +223,16 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
             {visible.map((ch) => {
+              const cfg = ch.config || {};
               const endpointSummary =
-                ch.config.webhookUrl ||
-                ch.config.url ||
-                ch.config.endpoint ||
-                ch.config.serverUrl ||
-                ch.config.chatId ||
-                ch.config.defaultTo ||
+                cfg.webhookUrl ||
+                cfg.url ||
+                cfg.endpoint ||
+                cfg.serverUrl ||
+                (cfg.chatId ? `Chat ID: ${cfg.chatId}` : '') ||
+                cfg.defaultTo ||
+                (cfg.topic ? `Topic: ${cfg.topic}` : '') ||
+                cfg.defaultIcon ||
                 CHANNEL_META[ch.type]?.protocol;
               return (
                 <tr key={ch.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
@@ -218,11 +246,11 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
                   <td className="px-4 py-3.5 text-slate-700 whitespace-nowrap dark:text-slate-300">
                     {getChannelLabel(ch.type, locale)}
                   </td>
-                  <td className="max-w-[240px] truncate px-4 py-3.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                  <td className="max-w-[260px] truncate px-4 py-3.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
                     {endpointSummary}
                   </td>
                   <td className="px-4 py-3.5 text-right font-mono text-slate-800 tabular-nums dark:text-slate-200">
-                    {ch.totalSent.toLocaleString()}
+                    {(ch.totalSent ?? 0).toLocaleString()}
                   </td>
                   <td className="px-4 py-3.5 whitespace-nowrap">
                     <button
@@ -276,7 +304,7 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
         </table>
       </div>
 
-      {/* Centered Dialog Modal (100% full-width inputs permitted inside centered Dialog) */}
+      {/* Centered Dialog Modal with Dynamic Per-Channel Form Fields */}
       {modalOpen && (
         <div
           role="dialog"
@@ -284,7 +312,7 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
           aria-labelledby="channel-modal-title"
           className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
         >
-          <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-center justify-between">
               <h2 id="channel-modal-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 {editing ? t.channels.editChannel : t.channels.addChannel}
@@ -301,20 +329,6 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
 
             <form onSubmit={handleSave} className="mt-5 space-y-4">
               <div>
-                <label htmlFor="ch-name" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {t.channels.name}
-                </label>
-                <input
-                  id="ch-name"
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="WeCom Production Alerts"
-                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
-              </div>
-
-              <div>
                 <label htmlFor="ch-type" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
                   {t.channels.type}
                 </label>
@@ -322,7 +336,7 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
                   id="ch-type"
                   disabled={Boolean(editing)}
                   value={type}
-                  onChange={(e) => setType(e.target.value as ChannelType)}
+                  onChange={(e) => handleTypeChange(e.target.value as ChannelType)}
                   className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 >
                   {ALL_TYPES.map((ct) => (
@@ -333,33 +347,110 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
                 </select>
               </div>
 
-              <div>
-                <label htmlFor="ch-endpoint" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {t.channels.endpoint}
-                </label>
-                <input
-                  id="ch-endpoint"
-                  type="text"
-                  value={endpoint}
-                  onChange={(e) => setEndpoint(e.target.value)}
-                  placeholder="https://..."
-                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
+              {/* Dynamic Protocol Guidance Box */}
+              <div
+                data-testid="channel-guide-box"
+                className="flex items-start gap-2.5 rounded-lg border border-blue-200/70 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-200"
+              >
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+                <div>
+                  <div className="font-semibold">
+                    {getChannelLabel(type, locale)} · {CHANNEL_META[type].protocol}
+                  </div>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-blue-800/90 dark:text-blue-300/90">
+                    {getSchemaGuide(activeSchema, locale)}
+                  </p>
+                </div>
               </div>
 
               <div>
-                <label htmlFor="ch-secret" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {t.channels.secret}
+                <label htmlFor="ch-name" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.channels.name}
                 </label>
                 <input
-                  id="ch-secret"
-                  type="password"
-                  value={secretValue}
-                  onChange={(e) => setSecretValue(e.target.value)}
-                  placeholder="••••••••••••"
-                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  id="ch-name"
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={isZh ? activeSchema.namePlaceholderZh : activeSchema.namePlaceholderEn}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
+
+              {/* Dynamic Per-Channel Configuration Fields */}
+              {activeSchema.fields.map((field) => {
+                const inputId = `ch-field-${type}-${field.key}`;
+                const value = fieldValues[field.key] ?? '';
+                const label = getFieldLabel(field, locale);
+                const placeholder = isZh ? field.placeholderZh : field.placeholderEn;
+                const help = isZh ? field.helpZh : field.helpEn;
+
+                return (
+                  <div key={`${type}-${field.key}`}>
+                    <label htmlFor={inputId} className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {label}
+                      {field.required && <span className="ml-1 text-rose-500">*</span>}
+                    </label>
+                    {field.inputType === 'select' && field.options ? (
+                      <select
+                        id={inputId}
+                        value={value}
+                        onChange={(e) => handleFieldChange(field.key, e.target.value)}
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      >
+                        {field.options.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {isZh ? opt.labelZh : opt.labelEn}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        id={inputId}
+                        type={field.inputType === 'url' ? 'url' : 'text'}
+                        value={value}
+                        onChange={(e) => handleFieldChange(field.key, e.target.value)}
+                        placeholder={placeholder}
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    )}
+                    {help && <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">{help}</p>}
+                  </div>
+                );
+              })}
+
+              {/* Conditional Channel-Specific Secret / Token Field */}
+              {activeSchema.secret && (
+                <div>
+                  <label htmlFor="ch-secret" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {locale === 'zh-CN'
+                      ? activeSchema.secret.labelZh
+                      : locale === 'ja-JP'
+                        ? activeSchema.secret.labelJa
+                        : activeSchema.secret.labelEn}
+                    {activeSchema.secret.requiredOnCreate && !editing?.hasSecret && (
+                      <span className="ml-1 text-rose-500">*</span>
+                    )}
+                  </label>
+                  <input
+                    id="ch-secret"
+                    type="password"
+                    value={secretValue}
+                    onChange={(e) => {
+                      setSecretValue(e.target.value);
+                      if (formError) setFormError(null);
+                    }}
+                    placeholder={
+                      editing?.hasSecret
+                        ? `•••••••••••• (${isZh ? '留空保持原密钥' : 'leave blank to keep'})`
+                        : isZh
+                          ? activeSchema.secret.placeholderZh
+                          : activeSchema.secret.placeholderEn
+                    }
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+              )}
 
               <div className="flex items-center gap-6 pt-1 text-xs text-slate-700 dark:text-slate-300">
                 <label className="inline-flex items-center gap-2">

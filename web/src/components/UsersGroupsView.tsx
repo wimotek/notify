@@ -23,6 +23,7 @@ const CHANNEL_TYPES: ChannelType[] = [
   'slack',
   'bark',
   'pushplus',
+  'webpush',
 ];
 
 export function UsersGroupsView({ locale, groups, users, channels, onRefresh, onNotify }: UsersGroupsViewProps) {

@@ -6,7 +6,6 @@ import { apiRequest, ApiError } from '../lib/api';
 
 interface PlaygroundViewProps {
   locale: Locale;
-  demoApiKey?: string;
   onRefresh: () => Promise<void>;
   onNotify: (type: ToastType, message: string, detail?: string) => void;
 }
@@ -21,6 +20,7 @@ const CHANNEL_OPTIONS: ChannelType[] = [
   'slack',
   'bark',
   'pushplus',
+  'webpush',
 ];
 
 const MCP_PRESETS = {
@@ -67,9 +67,13 @@ const MCP_PRESETS = {
   ),
 };
 
-export function PlaygroundView({ locale, demoApiKey, onRefresh, onNotify }: PlaygroundViewProps) {
+export function PlaygroundView({ locale, onRefresh, onNotify }: PlaygroundViewProps) {
   const t = getDict(locale);
-  const [mode, setMode] = useState<'rest' | 'mcp'>('rest');
+  const isEn = locale === 'en-US';
+  const [mode, setMode] = useState<'sendkey' | 'rest' | 'smtp_inbound' | 'mcp'>('sendkey');
+  const [skKeyInput, setSkKeyInput] = useState('');
+  const [smtpFrom, setSmtpFrom] = useState('zabbix@internal.local');
+  const [smtpFromName, setSmtpFromName] = useState('Zabbix Server');
 
   // REST state
   const [title, setTitle] = useState('Production TLS Certificate Check');
@@ -152,16 +156,90 @@ export function PlaygroundView({ locale, demoApiKey, onRefresh, onNotify }: Play
     }
   };
 
-  const curlExample = `curl -X POST "${window.location.origin}/api/v1/notify" \\
-  -H "Content-Type: application/json" \\
-  -H "X-API-Key: ${demoApiKey || 'ntf_live_your_api_key'}" \\
-  -d '${JSON.stringify({
-    title,
-    content,
-    priority,
-    recipient,
-    channels: selectedChannels,
-  })}'`;
+  const handleSendSendKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const activeKey = skKeyInput.trim();
+    if (!activeKey) {
+      setRestError(
+        isEn
+          ? 'Paste a Push Key created in My Push Portal (keys are shown once on creation).'
+          : '请粘贴在「我的推送中心」生成时显示的 Push Key（密钥仅在创建时显示一次）'
+      );
+      return;
+    }
+    setRestError(null);
+    setRunning(true);
+    try {
+      const resp = await fetch(`/send/${encodeURIComponent(activeKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: title.trim(),
+          desp: content.trim(),
+          priority,
+          recipient: recipient.trim() || undefined,
+          channels: selectedChannels.length ? selectedChannels : undefined,
+        }),
+      });
+      const res = (await resp.json()) as { ok?: boolean; error?: string; logs?: Array<{ smtpRelayUsed?: string }> };
+      setResponseJson(JSON.stringify(res, null, 2));
+      if (!resp.ok) throw new Error(res.error || 'SendKey push failed');
+      onNotify('success', `SendKey pushed (${res.logs?.length || 1} channel(s))`);
+      await onRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SendKey push failed';
+      setRestError(msg);
+      onNotify('error', msg);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleSendSmtpInbound = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRestError(null);
+    setRunning(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; queueItem: { id: string; relayUsed?: string } }>(
+        '/api/v1/smtp-inbound/submit',
+        {
+          method: 'POST',
+          body: {
+            clientApp: 'Playground SMTP Client',
+            clientFrom: smtpFrom.trim(),
+            clientFromName: smtpFromName.trim() || undefined,
+            to: recipient.trim() || 'ops-lead@acme-sme.io',
+            subject: title.trim(),
+            body: content.trim(),
+            processImmediately: true,
+          },
+        }
+      );
+      setResponseJson(JSON.stringify(res, null, 2));
+      onNotify('success', `SMTP Queued & Delivered (${res.queueItem.id})`, res.queueItem.relayUsed);
+      await onRefresh();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'SMTP inbound submit failed';
+      setRestError(msg);
+      onNotify('error', msg);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const activeSk = (skKeyInput || 'ntf_push_your_key').trim();
+  const curlExample =
+    mode === 'sendkey'
+      ? `curl -G "${window.location.origin}/send/${activeSk}" \\\n  --data-urlencode "title=${title}" \\\n  --data-urlencode "content=${content}"`
+      : mode === 'smtp_inbound'
+        ? `curl -X POST "${window.location.origin}/api/v1/smtp-inbound/submit" \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: ntf_api_your_api_key" \\\n  -d '${JSON.stringify({ clientApp: 'Zabbix', clientFrom: smtpFrom, to: recipient, subject: title, body: content })}'`
+        : `curl -X POST "${window.location.origin}/api/v1/notify" \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: ntf_api_your_api_key" \\\n  -d '${JSON.stringify({
+            title,
+            content,
+            priority,
+            recipient,
+            channels: selectedChannels,
+          })}'`;
 
   const inputBase =
     'ergo-input block rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100';
@@ -176,35 +254,88 @@ export function PlaygroundView({ locale, demoApiKey, onRefresh, onNotify }: Play
       </div>
 
       {/* Mode Switcher */}
-      <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
-        <button
-          type="button"
-          onClick={() => setMode('rest')}
-          className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
-            mode === 'rest'
-              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-          }`}
-        >
-          {t.playground.tabRest}
-        </button>
-        <button
-          type="button"
-          onClick={() => setMode('mcp')}
-          className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
-            mode === 'mcp'
-              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-          }`}
-        >
-          {t.playground.tabMcp}
-        </button>
+      <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+        {(
+          [
+            { id: 'sendkey', label: isEn ? 'Push Key Webhook' : 'Push Key 推送链接' },
+            { id: 'smtp_inbound', label: isEn ? 'SMTP Inbound Queue' : 'SMTP 入站中继' },
+            { id: 'rest', label: t.playground.tabRest },
+            { id: 'mcp', label: t.playground.tabMcp },
+          ] as const
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setMode(tab.id)}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+              mode === tab.id
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
       </div>
 
       <div className="grid gap-6 lg:grid-cols-12">
         <section className="rounded-lg border border-slate-200 bg-white p-6 lg:col-span-7 dark:border-slate-800 dark:bg-slate-900">
-          {mode === 'rest' ? (
-            <form onSubmit={handleSendRest} className="space-y-4">
+          {mode !== 'mcp' ? (
+            <form
+              onSubmit={
+                mode === 'sendkey'
+                  ? handleSendSendKey
+                  : mode === 'smtp_inbound'
+                    ? handleSendSmtpInbound
+                    : handleSendRest
+              }
+              className="space-y-4"
+            >
+              {mode === 'sendkey' && (
+                <div>
+                  <label htmlFor="pg-sk" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Push Key (/send/:pushKey)
+                  </label>
+                  <input
+                    id="pg-sk"
+                    type="text"
+                    value={skKeyInput}
+                    onChange={(e) => setSkKeyInput(e.target.value)}
+                    placeholder="ntf_push_..."
+                    className={`${inputBase} font-mono`}
+                  />
+                </div>
+              )}
+
+              {mode === 'smtp_inbound' && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="pg-smtp-from" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {isEn ? 'Client Original From' : '客户端原始 From 邮箱'}
+                    </label>
+                    <input
+                      id="pg-smtp-from"
+                      type="email"
+                      value={smtpFrom}
+                      onChange={(e) => setSmtpFrom(e.target.value)}
+                      className={`${inputBase} font-mono`}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="pg-smtp-from-name" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {isEn ? 'Client Display Name' : '客户端发件人显示名'}
+                    </label>
+                    <input
+                      id="pg-smtp-from-name"
+                      type="text"
+                      value={smtpFromName}
+                      onChange={(e) => setSmtpFromName(e.target.value)}
+                      className={inputBase}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div>
                 <label htmlFor="pg-title" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
                   {t.playground.sendTitle}

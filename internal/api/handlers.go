@@ -13,24 +13,43 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// RegisterRoutes mounts all production REST & MCP API routes onto mux.
+// RegisterRoutes mounts all production REST, OAuth/OIDC, Push Key, Portal, Web Push & MCP API routes onto mux.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+	// Public marketing overview
+	mux.HandleFunc("/api/public/overview", s.handlePublicOverview)
+
 	// Setup wizard
 	mux.HandleFunc("/api/setup/status", s.handleSetupStatus)
 	mux.HandleFunc("/api/setup/test-db", s.handleSetupTestDB)
 	mux.HandleFunc("/api/setup/test-redis", s.handleSetupTestRedis)
 	mux.HandleFunc("/api/setup/complete", s.handleSetupComplete)
 
-	// Auth
+	// Auth & wimotek/OAuth (OIDC 1.0 + PKCE S256 + SLO)
+	mux.HandleFunc("/login", s.handleOIDCLoginRedirect)
+	mux.HandleFunc("/auth/callback", s.handleOIDCCallback)
+	mux.HandleFunc("/auth/callback/", s.handleOIDCCallback)
+	mux.HandleFunc("/logout", s.handleOIDCLogoutRedirect)
 	mux.HandleFunc("/api/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("/api/auth/me", s.handleAuthMe)
 	mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("/api/auth/url", s.handleAuthURL)
-	mux.HandleFunc("/api/auth/oauth/bind", s.handleOAuthNotReady)
-	mux.HandleFunc("/api/auth/oauth/register", s.handleOAuthNotReady)
-	mux.HandleFunc("/api/auth/oauth/cancel-pending", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
+	mux.HandleFunc("/api/auth/oauth/bind", s.handleOAuthBind)
+	mux.HandleFunc("/api/auth/oauth/register", s.handleOAuthRegister)
+	mux.HandleFunc("/api/auth/oauth/cancel-pending", s.handleOAuthCancelPending)
+
+	// User Self-Service Portal & Web Push
+	mux.HandleFunc("/api/me/portal", s.handleMePortal)
+	mux.HandleFunc("/api/me/preferences", s.handleMePreferences)
+	mux.HandleFunc("/api/me/rotate-sendkey", s.handleMeRotateSendKey)
+	mux.HandleFunc("/api/me/rotate-apikey", s.handleMeRotateAPIKey)
+	mux.HandleFunc("/api/me/smtp-credentials", s.handleMeSMTPCredentials)
+	mux.HandleFunc("/api/me/smtp-credentials/", s.handleMeSMTPCredentials)
+	mux.HandleFunc("/api/webpush/vapid-public-key", s.handleWebPushVAPID)
+	mux.HandleFunc("/api/me/webpush/", s.handleMeWebPush)
+
+	// Zero-Header Push Key Webhook Ingestion
+	mux.HandleFunc("/send/", s.handleSendKeyDispatch)
 
 	// Dashboard & Logs
 	mux.HandleFunc("/api/dashboard", s.handleDashboard)
@@ -40,10 +59,15 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/channels", s.handleChannelsCollection)
 	mux.HandleFunc("/api/channels/", s.handleChannelItem)
 
-	// SMTP Relay Pool
+	// SMTP Relay Pool, Inbound Gateway, Alerts & Queue
 	mux.HandleFunc("/api/smtp", s.handleSMTPCollection)
 	mux.HandleFunc("/api/smtp/strategy", s.handleSMTPStrategy)
+	mux.HandleFunc("/api/smtp/inbound-config", s.handleSMTPInboundConfig)
+	mux.HandleFunc("/api/smtp/alert-policy", s.handleSMTPAlertPolicy)
+	mux.HandleFunc("/api/smtp/alerts/", s.handleSMTPAlerts)
+	mux.HandleFunc("/api/smtp/queue/", s.handleSMTPQueue)
 	mux.HandleFunc("/api/smtp/", s.handleSMTPItem)
+	mux.HandleFunc("/api/v1/smtp-inbound/submit", s.handleSMTPInboundSubmit)
 
 	// Groups & Users
 	mux.HandleFunc("/api/groups", s.handleGroupsCollection)
@@ -114,9 +138,24 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		breakdown = append(breakdown, ChannelMixPoint{Type: k, Count: v})
 	}
 
-	recent := s.state.Logs
-	if len(recent) > 8 {
-		recent = recent[:8]
+	recent := make([]DeliveryLog, 0, 8)
+	for i, l := range s.state.Logs {
+		if i >= 8 {
+			break
+		}
+		recent = append(recent, l)
+	}
+	queuedSMTP := 0
+	for _, q := range s.state.SMTPQueue {
+		if q.Status == "queued" || q.Status == "retrying" || q.Status == "processing" {
+			queuedSMTP++
+		}
+	}
+	unackAlerts := 0
+	for _, a := range s.state.RelayAlerts {
+		if !a.Acknowledged {
+			unackAlerts++
+		}
 	}
 
 	now := time.Now().UTC()
@@ -151,6 +190,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		DailySMTPCapacity:   dailyCap,
 		MonthlySMTPUsed:     monthlyUsed,
 		MonthlySMTPCapacity: monthlyCap,
+		QueuedSMTPCount:     queuedSMTP,
+		UnackRelayAlerts:    unackAlerts,
 		HourlySeries:        hourly,
 		ChannelBreakdown:    breakdown,
 		RecentLogs:          recent,
@@ -252,11 +293,9 @@ func (s *Server) handleChannelsCollection(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, "Channel name and type are required")
 			return
 		}
-		if wh := req.Config["webhookUrl"]; wh != "" {
-			if err := channel.ValidatePublicURL(wh); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
+		if err := channel.ValidateConfigURLs(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 		enabled := true
 		if req.Enabled != nil {
@@ -303,12 +342,8 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 			if s.state.Channels[i].ID == id {
 				ch := &s.state.Channels[i]
 				now := time.Now().UTC().Format(time.RFC3339)
-				if wh := ch.Config["webhookUrl"]; wh != "" {
-					if err := channel.SendSignedWebhook(r.Context(), wh, ch.SecretValue, map[string]any{
-						"event":     "notify.test",
-						"channel":   ch.Name,
-						"timestamp": now,
-					}); err != nil {
+				if ch.Type != "smtp" && ch.Type != "webpush" {
+					if err := channel.DispatchChannel(r.Context(), ch.Type, ch.Config, ch.SecretValue, "[notify] Channel Verification", "Channel connectivity test from notify console.", "normal"); err != nil {
 						ch.LastTestedAt = now
 						ch.LastStatus = "error"
 						_ = s.saveStateLocked()
@@ -340,11 +375,9 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
 			return
 		}
-		if req.Config != nil && req.Config["webhookUrl"] != "" {
-			if err := channel.ValidatePublicURL(req.Config["webhookUrl"]); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
+		if err := channel.ValidateConfigURLs(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -440,9 +473,22 @@ func (s *Server) handleSMTPCollection(w http.ResponseWriter, r *http.Request) {
 		for _, rel := range s.state.Relays {
 			relays = append(relays, toSMTPRelayDTO(rel))
 		}
+		alerts := make([]RelayIncidentAlert, 0, len(s.state.RelayAlerts))
+		alerts = append(alerts, s.state.RelayAlerts...)
+		queue := make([]SMTPQueueItem, 0, len(s.state.SMTPQueue))
+		queue = append(queue, s.state.SMTPQueue...)
 		strategy := s.cfg.SMTPStrategy
+		inbound := s.cfg.SMTPInbound
+		alertPolicy := s.cfg.RelayAlertPolicy
 		s.mu.RUnlock()
-		writeJSON(w, http.StatusOK, map[string]any{"strategy": strategy, "relays": relays})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"strategy":      strategy,
+			"relays":        relays,
+			"inboundConfig": inbound,
+			"alertPolicy":   alertPolicy,
+			"alerts":        alerts,
+			"queue":         queue,
+		})
 	case http.MethodPost:
 		var req StoredSMTPRelay
 		if err := decodeJSON(r, &req); err != nil {
@@ -886,7 +932,8 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.scanBackupsLocked()
 		sys := s.systemDTOLocked()
-		backups := append([]BackupRecord(nil), s.state.Backups...)
+		backups := make([]BackupRecord, 0, len(s.state.Backups))
+		backups = append(backups, s.state.Backups...)
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"system": sys, "backups": backups})
 	case http.MethodPut:
@@ -1077,11 +1124,13 @@ func (s *Server) handleNotifyDispatch(w http.ResponseWriter, r *http.Request) {
 	if priority == "" {
 		priority = "normal"
 	}
-	recipient := strings.TrimSpace(req.Recipient)
+	s.dispatchForActor(w, r, actor, source, strings.TrimSpace(req.Title), strings.TrimSpace(req.Content), priority, strings.TrimSpace(req.Recipient), req.Channels)
+}
+
+func (s *Server) dispatchForActor(w http.ResponseWriter, r *http.Request, actor StoredUser, source, title, content, priority, recipient string, targets []string) {
 	if recipient == "" {
 		recipient = actor.Email
 	}
-	targets := req.Channels
 	if len(targets) == 0 {
 		targets = actor.PreferredChannels
 	}
@@ -1116,8 +1165,8 @@ func (s *Server) handleNotifyDispatch(w http.ResponseWriter, r *http.Request) {
 			Username:          actor.Username,
 			GroupID:           actor.GroupID,
 			GroupName:         groupName,
-			Title:             req.Title,
-			Content:           req.Content,
+			Title:             title,
+			Content:           content,
 			Priority:          priority,
 			Recipient:         recipient,
 			ChannelsRequested: targets,
@@ -1156,7 +1205,7 @@ func (s *Server) handleNotifyDispatch(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			pool := smtppool.NewPool(smtppool.Strategy(strategy), poolRelays)
-			relayUsed, attempts, err := pool.Send(r.Context(), recipient, req.Title, req.Content)
+			relayUsed, attempts, err := pool.Send(r.Context(), recipient, title, content)
 			for _, a := range attempts {
 				entry.Attempts = append(entry.Attempts, DeliveryAttempt{
 					Attempt:   a.Attempt,
@@ -1183,7 +1232,7 @@ func (s *Server) handleNotifyDispatch(w http.ResponseWriter, r *http.Request) {
 		} else {
 			var matched *StoredChannel
 			for i := range channels {
-				if channels[i].Enabled && channels[i].Type == chType {
+				if channels[i].Enabled && (channels[i].Type == chType || channels[i].ID == chType) {
 					matched = &channels[i]
 					break
 				}
@@ -1197,42 +1246,28 @@ func (s *Server) handleNotifyDispatch(w http.ResponseWriter, r *http.Request) {
 					Timestamp: now,
 				})
 			} else {
+				entry.ChannelUsed = matched.Type
 				entry.ChannelName = matched.Name
 				start := time.Now()
-				wh := matched.Config["webhookUrl"]
-				if wh != "" {
-					err := channel.SendSignedWebhook(r.Context(), wh, matched.SecretValue, map[string]any{
-						"title":    req.Title,
-						"content":  req.Content,
-						"priority": priority,
+				err := channel.DispatchChannel(r.Context(), matched.Type, matched.Config, matched.SecretValue, title, content, priority)
+				if err == nil {
+					entry.Status = "delivered"
+					anyOK = true
+					entry.Attempts = append(entry.Attempts, DeliveryAttempt{
+						Attempt:   1,
+						Target:    matched.Name,
+						Status:    "success",
+						LatencyMs: time.Since(start).Milliseconds(),
+						Detail:    "200 OK",
+						Timestamp: now,
 					})
-					if err == nil {
-						entry.Status = "delivered"
-						anyOK = true
-						entry.Attempts = append(entry.Attempts, DeliveryAttempt{
-							Attempt:   1,
-							Target:    matched.Name,
-							Status:    "success",
-							LatencyMs: time.Since(start).Milliseconds(),
-							Detail:    "200 OK",
-							Timestamp: now,
-						})
-					} else {
-						entry.Attempts = append(entry.Attempts, DeliveryAttempt{
-							Attempt:   1,
-							Target:    matched.Name,
-							Status:    "failed",
-							LatencyMs: time.Since(start).Milliseconds(),
-							Detail:    err.Error(),
-							Timestamp: now,
-						})
-					}
 				} else {
 					entry.Attempts = append(entry.Attempts, DeliveryAttempt{
 						Attempt:   1,
 						Target:    matched.Name,
 						Status:    "failed",
-						Detail:    "Webhook URL not configured on channel",
+						LatencyMs: time.Since(start).Milliseconds(),
+						Detail:    err.Error(),
 						Timestamp: now,
 					})
 				}

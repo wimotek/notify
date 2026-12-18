@@ -12,7 +12,7 @@ export function LogsView({ locale, logs }: LogsViewProps) {
   const t = getDict(locale);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'delivered' | 'failed'>('all');
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'api' | 'mcp' | 'console'>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'sendkey' | 'smtp_inbound' | 'api' | 'mcp' | 'system_alert'>('all');
   const [expandedId, setExpandedId] = useState<string | null>(logs[0]?.id || null);
 
   const filtered = logs.filter((log) => {
@@ -71,8 +71,8 @@ export function LogsView({ locale, logs }: LogsViewProps) {
             ))}
           </div>
 
-          <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
-            {(['all', 'api', 'mcp', 'console'] as const).map((src) => (
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+            {(['all', 'sendkey', 'smtp_inbound', 'api', 'mcp', 'system_alert'] as const).map((src) => (
               <button
                 key={src}
                 type="button"
@@ -83,7 +83,7 @@ export function LogsView({ locale, logs }: LogsViewProps) {
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
                 }`}
               >
-                {src === 'all' ? t.common.all : src}
+                {src === 'all' ? t.common.all : src.replace('_', ' ')}
               </button>
             ))}
           </div>
@@ -177,6 +177,13 @@ export function LogsView({ locale, logs }: LogsViewProps) {
                             {t.logs.traceTitle} — {log.requestId}
                           </div>
                           <p className="mb-3 text-xs text-slate-600 dark:text-slate-400">{log.content}</p>
+                          {log.senderRewrite && (
+                            <div className="mb-3 rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                              <span className="font-semibold text-slate-800 dark:text-slate-200">Sender Rewrite ({log.senderRewrite.mode}): </span>
+                              {log.senderRewrite.clientFrom} → <span className="text-blue-700 dark:text-blue-400">{log.senderRewrite.headerFrom}</span>
+                              {log.senderRewrite.replyTo ? ` | Reply-To: ${log.senderRewrite.replyTo}` : ''}
+                            </div>
+                          )}
                           <div className="space-y-2">
                             {log.attempts.map((a) => (
                               <div

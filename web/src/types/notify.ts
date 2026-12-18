@@ -10,11 +10,28 @@ export type ChannelType =
   | 'telegram'
   | 'slack'
   | 'bark'
-  | 'pushplus';
+  | 'pushplus'
+  | 'webpush';
 
 export type SmtpRoutingStrategy = 'failover' | 'weighted_round_robin' | 'least_used';
 
 export type SmtpHealthStatus = 'healthy' | 'degraded' | 'exhausted' | 'disabled';
+
+export type SenderRewriteMode =
+  | 'force_relay_sender_preserve_reply_to'
+  | 'domain_match_else_rewrite'
+  | 'passthrough_strict';
+
+export interface SenderRewriteResult {
+  mode: SenderRewriteMode;
+  clientFrom: string;
+  envelopeFrom: string;
+  headerFrom: string;
+  replyTo?: string;
+  xOriginalFrom?: string;
+  rewritten: boolean;
+  reason: string;
+}
 
 export interface SmtpRelay {
   id: string;
@@ -27,17 +44,19 @@ export interface SmtpRelay {
   hasPassword?: boolean;
   fromAddress: string;
   fromName: string;
+  verifiedDomains?: string[]; // SPF/DKIM verified domains allowed by this relay
+  senderRewriteOverride?: SenderRewriteMode;
   tlsMode: 'starttls' | 'smtps' | 'none';
-  priority: number;
-  weight: number;
-  dailyLimit: number;
-  monthlyLimit: number;
+  priority: number; // Lower = higher priority in failover mode
+  weight: number; // Relative weight for weighted round robin
+  dailyLimit: number; // 0 = unlimited
+  monthlyLimit: number; // 0 = unlimited
   usedToday: number;
   usedThisMonth: number;
-  dailyResetHourUtc: number;
-  dailyResetMinuteUtc: number;
-  monthlyResetDay: number;
-  resetTimezone: string;
+  dailyResetHourUtc: number; // 0-23 (e.g., Resend = 0 => 00:00 UTC / 08:00 Beijing)
+  dailyResetMinuteUtc: number; // 0-59
+  monthlyResetDay: number; // 1-28 (day of month in UTC)
+  resetTimezone: string; // Reference display timezone (e.g., 'UTC', 'Asia/Shanghai')
   lastDailyResetAt?: string;
   lastMonthlyResetAt?: string;
   nextDailyResetAt?: string;
@@ -49,6 +68,68 @@ export interface SmtpRelay {
   consecutiveFailures: number;
   lastError?: string;
   lastUsedAt?: string;
+}
+
+export interface SmtpInboundConfig {
+  enabled: boolean;
+  listenHost: string;
+  starttlsPort: number;
+  smtpsPort: number;
+  senderRewriteMode: SenderRewriteMode;
+  maxQueueRetries: number;
+}
+
+export interface RelayAlertPolicy {
+  enabled: boolean;
+  alertChannels: ChannelType[]; // Non-SMTP channels (e.g. WeCom, DingTalk, Feishu, Telegram, Webhook)
+  adminRecipients: string;
+  quotaWarningPercent: number; // e.g. 80 (%)
+  onQuotaExhausted: boolean;
+  onRelayFailure: boolean;
+  onAllRelaysDown: boolean;
+  cooldownMinutes: number;
+}
+
+export type RelayAlertEventType =
+  | 'quota_warning'
+  | 'quota_exhausted'
+  | 'relay_failure'
+  | 'all_relays_down'
+  | 'test_alert';
+
+export interface RelayIncidentAlert {
+  id: string;
+  severity: 'warning' | 'critical';
+  eventType: RelayAlertEventType;
+  relayId?: string;
+  relayName?: string;
+  title: string;
+  message: string;
+  notifiedChannels: ChannelType[];
+  acknowledged: boolean;
+  createdAt: string;
+}
+
+export type SmtpQueueStatus = 'queued' | 'processing' | 'delivered' | 'retrying' | 'dead_letter';
+
+export interface SmtpQueueItem {
+  id: string;
+  userId: string;
+  username: string;
+  clientApp: string;
+  clientFrom: string;
+  clientFromName?: string;
+  to: string;
+  subject: string;
+  body: string;
+  status: SmtpQueueStatus;
+  retryCount: number;
+  maxRetries: number;
+  relayUsed?: string;
+  senderRewrite?: SenderRewriteResult;
+  error?: string;
+  createdAt: string;
+  processedAt?: string;
 }
 
 export interface NotificationChannel {
@@ -85,18 +166,18 @@ export type UserRole = 'super_admin' | 'admin' | 'member';
 export interface OAuthIdentity {
   id: string;
   userId: string;
-  provider: string;
+  provider: string; // e.g., 'wimotek'
   providerSub: string;
   email: string;
   linkedAt: string;
 }
 
 export interface OAuthConfig {
-  issuer: string;
-  clientId: string;
-  hasClientSecret: boolean;
-  redirectUri: string;
-  allowNewUserRegistration: boolean;
+  issuer: string; // OAUTH_ISSUER
+  clientId: string; // OAUTH_CLIENT_ID
+  hasClientSecret: boolean; // OAUTH_CLIENT_SECRET (never exposed raw to browser)
+  redirectUri: string; // OAUTH_REDIRECT_URI
+  allowNewUserRegistration: boolean; // Default: true
 }
 
 export interface PendingOAuthProfile {
@@ -116,9 +197,22 @@ export interface UserAccount {
   role: UserRole;
   groupId: string;
   groupName?: string;
-  preferredChannels: string[];
+  preferredChannels: string[]; // Channel IDs
+  personalChannelTargets?: Record<string, string>; // Per-channel personal receiver override (email/chatId/webhook)
   apiKeyPrefix: string;
   apiKeyMasked: string;
+  apiKeyCreatedAt?: string;
+  apiKeyExpiresAt?: string | null;
+  sendKeyPrefix?: string;
+  sendKeyMasked?: string;
+  sendKeyCreatedAt?: string;
+  sendKeyExpiresAt?: string | null;
+  smtpUsername?: string;
+  smtpPasswordPrefix?: string;
+  smtpPasswordMasked?: string;
+  smtpPasswordConfigured?: boolean;
+  smtpPasswordCreatedAt?: string;
+  smtpPasswordExpiresAt?: string | null;
   status: 'active' | 'locked';
   oidcProvider?: 'local' | 'wimotek' | 'github' | 'google' | 'wecom';
   hasLocalPassword: boolean;
@@ -129,7 +223,7 @@ export interface UserAccount {
 
 export interface DeliveryAttempt {
   attempt: number;
-  target: string;
+  target: string; // Relay name or channel endpoint
   status: 'success' | 'failed' | 'skipped_quota' | 'retrying';
   latencyMs: number;
   detail: string;
@@ -139,7 +233,7 @@ export interface DeliveryAttempt {
 export interface DeliveryLog {
   id: string;
   requestId: string;
-  source: 'api' | 'mcp' | 'console' | 'test';
+  source: 'api' | 'sendkey' | 'smtp_inbound' | 'mcp' | 'console' | 'test' | 'system_alert';
   userId: string;
   username: string;
   groupId: string;
@@ -152,6 +246,7 @@ export interface DeliveryLog {
   channelUsed: ChannelType;
   channelName: string;
   smtpRelayUsed?: string;
+  senderRewrite?: SenderRewriteResult;
   status: 'delivered' | 'failed' | 'partial';
   attempts: DeliveryAttempt[];
   createdAt: string;
@@ -194,6 +289,8 @@ export interface SystemConfig {
   tlsCertSubject: string;
   tlsExpiresAt: string;
   smtpStrategy: SmtpRoutingStrategy;
+  smtpInbound: SmtpInboundConfig;
+  relayAlertPolicy: RelayAlertPolicy;
 }
 
 export interface DashboardSummary {
@@ -206,9 +303,54 @@ export interface DashboardSummary {
   dailySmtpCapacity: number;
   monthlySmtpUsed: number;
   monthlySmtpCapacity: number;
+  queuedSmtpCount: number;
+  unackRelayAlerts: number;
   hourlySeries: Array<{ hour: string; delivered: number; failed: number }>;
   channelBreakdown: Array<{ type: ChannelType; count: number }>;
   recentLogs: DeliveryLog[];
+}
+
+export interface WebPushSubscriptionRecord {
+  id: string;
+  userId: string;
+  endpoint: string;
+  gatewayHost: string;
+  deviceLabel: string;
+  browser: string;
+  createdAt: string;
+  lastSuccessAt?: string;
+  lastError?: string;
+}
+
+export interface VapidPublicInfo {
+  publicKey: string;
+  subject: string;
+  configured: boolean;
+}
+
+export interface UserPortalPayload {
+  user: UserAccount;
+  group: UserGroup;
+  allowedChannels: NotificationChannel[];
+  smtpInbound: {
+    enabled: boolean;
+    host: string;
+    starttlsPort: number;
+    smtpsPort: number;
+    username: string;
+    passwordMasked: string;
+    passwordConfigured: boolean;
+    passwordCreatedAt?: string;
+    passwordExpiresAt?: string | null;
+    senderRewriteMode: SenderRewriteMode;
+  };
+  webPush: {
+    vapidPublicKey: string;
+    vapidSubject: string;
+    subscriptions: WebPushSubscriptionRecord[];
+  };
+  recentLogs: DeliveryLog[];
+  recentQueue: SmtpQueueItem[];
 }
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';

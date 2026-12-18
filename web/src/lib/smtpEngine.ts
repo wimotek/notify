@@ -1,4 +1,14 @@
-import type { DeliveryAttempt, SmtpHealthStatus, SmtpRelay, SmtpRoutingStrategy } from '../types/notify';
+import type {
+  DeliveryAttempt,
+  RelayAlertEventType,
+  RelayAlertPolicy,
+  RelayIncidentAlert,
+  SenderRewriteMode,
+  SenderRewriteResult,
+  SmtpHealthStatus,
+  SmtpRelay,
+  SmtpRoutingStrategy,
+} from '../types/notify';
 
 export interface RelayQuotaCheck {
   available: boolean;
@@ -396,4 +406,205 @@ export function executeSmtpDispatch(
     nextCursor: roundRobinCursor + 1,
     error: 'All eligible SMTP relays failed or exhausted quota',
   };
+}
+
+const BASIC_EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+
+export function extractEmailDomain(addr: string | undefined): string {
+  if (!addr) return '';
+  const cleaned = addr.trim().toLowerCase();
+  const at = cleaned.lastIndexOf('@');
+  if (at === -1) return '';
+  return cleaned.slice(at + 1);
+}
+
+/**
+ * Resolves how Envelope-From (MAIL FROM), Header From, Reply-To, and X-Original-From
+ * are constructed when an email submitted by an SMTP client is routed to a specific outbound relay pool.
+ *
+ * Prevents SPF/DKIM/DMARC rejections across heterogeneous relay providers (Brevo / MailerSend / Resend / SES).
+ */
+export function resolveSenderRewrite(params: {
+  clientFrom?: string;
+  clientFromName?: string;
+  relay: Pick<SmtpRelay, 'name' | 'fromAddress' | 'fromName' | 'verifiedDomains' | 'senderRewriteOverride'>;
+  poolMode: SenderRewriteMode;
+}): SenderRewriteResult {
+  const effectiveMode: SenderRewriteMode = params.relay.senderRewriteOverride || params.poolMode;
+  const rawClientFrom = (params.clientFrom || '').trim();
+  const validClientEmail = BASIC_EMAIL_RE.test(rawClientFrom) ? rawClientFrom : '';
+  const clientDomain = extractEmailDomain(validClientEmail);
+  const relayFrom = params.relay.fromAddress.trim();
+  const relayDomain = extractEmailDomain(relayFrom);
+
+  const verifiedDomains = new Set<string>(
+    [relayDomain, ...(params.relay.verifiedDomains || [])]
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const displayLabel = params.clientFromName?.trim()
+    ? `${params.clientFromName.trim()} via ${params.relay.fromName || 'Notify'}`
+    : validClientEmail
+      ? `${validClientEmail} via ${params.relay.fromName || 'Notify'}`
+      : params.relay.fromName || 'Notify';
+
+  if (effectiveMode === 'passthrough_strict') {
+    const addr = validClientEmail || relayFrom;
+    const headerFrom = params.clientFromName?.trim() ? `"${params.clientFromName.trim()}" <${addr}>` : addr;
+    return {
+      mode: effectiveMode,
+      clientFrom: rawClientFrom || relayFrom,
+      envelopeFrom: addr,
+      headerFrom,
+      rewritten: !validClientEmail,
+      reason: validClientEmail
+        ? `Strict passthrough: preserved client sender <${addr}>`
+        : `Client sender invalid/empty — fell back to relay sender <${relayFrom}>`,
+    };
+  }
+
+  if (effectiveMode === 'domain_match_else_rewrite') {
+    if (validClientEmail && clientDomain && verifiedDomains.has(clientDomain)) {
+      const headerFrom = params.clientFromName?.trim()
+        ? `"${params.clientFromName.trim()}" <${validClientEmail}>`
+        : validClientEmail;
+      return {
+        mode: effectiveMode,
+        clientFrom: rawClientFrom,
+        envelopeFrom: validClientEmail,
+        headerFrom,
+        rewritten: false,
+        reason: `Domain "${clientDomain}" is SPF/DKIM verified on ${params.relay.name} — kept client sender`,
+      };
+    }
+    return {
+      mode: effectiveMode,
+      clientFrom: rawClientFrom || '(empty)',
+      envelopeFrom: relayFrom,
+      headerFrom: `"${displayLabel}" <${relayFrom}>`,
+      replyTo: validClientEmail || undefined,
+      xOriginalFrom: rawClientFrom || undefined,
+      rewritten: true,
+      reason: validClientEmail
+        ? `Domain "${clientDomain}" not verified on ${params.relay.name} — rewritten to <${relayFrom}> with Reply-To preserved`
+        : `Client sender empty/invalid — rewritten to relay verified sender <${relayFrom}>`,
+    };
+  }
+
+  // Default: 'force_relay_sender_preserve_reply_to'
+  return {
+    mode: effectiveMode,
+    clientFrom: rawClientFrom || '(empty)',
+    envelopeFrom: relayFrom,
+    headerFrom: `"${displayLabel}" <${relayFrom}>`,
+    replyTo: validClientEmail && validClientEmail.toLowerCase() !== relayFrom.toLowerCase() ? validClientEmail : undefined,
+    xOriginalFrom: rawClientFrom || undefined,
+    rewritten: true,
+    reason: `Forced verified relay sender <${relayFrom}> for SPF/DKIM/DMARC alignment${
+      validClientEmail && validClientEmail.toLowerCase() !== relayFrom.toLowerCase()
+        ? `; Reply-To set to <${validClientEmail}>`
+        : ''
+    }`,
+  };
+}
+
+export interface PendingRelayAlertCandidate {
+  severity: 'warning' | 'critical';
+  eventType: RelayAlertEventType;
+  relayId?: string;
+  relayName?: string;
+  title: string;
+  message: string;
+}
+
+/**
+ * Evaluates SMTP relay pool state against the administrator's alert policy and returns
+ * deduplicated incident alerts respecting the configured cooldown window.
+ */
+export function evaluateRelayAlerts(params: {
+  relays: SmtpRelay[];
+  policy: RelayAlertPolicy;
+  existingAlerts: RelayIncidentAlert[];
+  nowIso?: string;
+}): PendingRelayAlertCandidate[] {
+  const { relays, policy, existingAlerts } = params;
+  if (!policy.enabled) return [];
+  const nowMs = new Date(params.nowIso || new Date().toISOString()).getTime();
+  const cooldownMs = Math.max(0, policy.cooldownMinutes) * 60_000;
+
+  const isInCooldown = (eventType: RelayAlertEventType, relayId?: string): boolean => {
+    if (cooldownMs === 0) return false;
+    return existingAlerts.some((a) => {
+      if (a.eventType !== eventType) return false;
+      if ((a.relayId || '') !== (relayId || '')) return false;
+      const age = nowMs - new Date(a.createdAt).getTime();
+      return age >= 0 && age < cooldownMs;
+    });
+  };
+
+  const candidates: PendingRelayAlertCandidate[] = [];
+  const enabledRelays = relays.filter((r) => r.enabled);
+  const healthyAvailable = enabledRelays.filter(
+    (r) => checkRelayQuota(r).available && r.consecutiveFailures < 2
+  );
+
+  if (policy.onAllRelaysDown && enabledRelays.length > 0 && healthyAvailable.length === 0) {
+    if (!isInCooldown('all_relays_down')) {
+      candidates.push({
+        severity: 'critical',
+        eventType: 'all_relays_down',
+        title: 'SMTP Relay Pool Exhausted / All Nodes Unavailable',
+        message: `All ${enabledRelays.length} enabled SMTP relay node(s) are either degraded or out of quota. Outbound mail delivery is stalled until a node recovers or quota resets.`,
+      });
+    }
+  }
+
+  for (const relay of enabledRelays) {
+    const quota = checkRelayQuota(relay);
+    const utilizationPct = Math.round(computeQuotaUtilization(relay) * 100);
+
+    if (policy.onRelayFailure && relay.consecutiveFailures >= 2) {
+      if (!isInCooldown('relay_failure', relay.id)) {
+        candidates.push({
+          severity: 'critical',
+          eventType: 'relay_failure',
+          relayId: relay.id,
+          relayName: relay.name,
+          title: `SMTP Relay Fault: ${relay.name}`,
+          message: `Relay ${relay.name} (${relay.host}:${relay.port}) entered degraded state (${relay.consecutiveFailures} consecutive failures). Last error: ${relay.lastError || 'Upstream handshake failure'}. Traffic automatically failing over.`,
+        });
+      }
+    }
+
+    if (policy.onQuotaExhausted && !quota.available) {
+      if (!isInCooldown('quota_exhausted', relay.id)) {
+        const detail =
+          quota.reason === 'daily_quota_exceeded'
+            ? `daily limit ${relay.usedToday}/${relay.dailyLimit}`
+            : `monthly limit ${relay.usedThisMonth}/${relay.monthlyLimit}`;
+        candidates.push({
+          severity: 'critical',
+          eventType: 'quota_exhausted',
+          relayId: relay.id,
+          relayName: relay.name,
+          title: `SMTP Quota Exhausted: ${relay.name}`,
+          message: `Relay ${relay.name} reached 100% of its ${detail}. Automatic failover routed subsequent emails to backup nodes.`,
+        });
+      }
+    } else if (policy.quotaWarningPercent > 0 && utilizationPct >= policy.quotaWarningPercent) {
+      if (!isInCooldown('quota_warning', relay.id)) {
+        candidates.push({
+          severity: 'warning',
+          eventType: 'quota_warning',
+          relayId: relay.id,
+          relayName: relay.name,
+          title: `SMTP Quota Warning (${utilizationPct}%): ${relay.name}`,
+          message: `Relay ${relay.name} has consumed ${utilizationPct}% of its configured quota (today ${relay.usedToday}/${relay.dailyLimit || '∞'}, month ${relay.usedThisMonth}/${relay.monthlyLimit || '∞'}).`,
+        });
+      }
+    }
+  }
+
+  return candidates;
 }

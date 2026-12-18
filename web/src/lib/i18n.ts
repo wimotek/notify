@@ -73,6 +73,13 @@ export const CHANNEL_META: Record<
     protocol: 'HTTPS Token',
     hint: 'WeChat single & topic broadcast notifications',
   },
+  webpush: {
+    labelZh: 'Web Push 浏览器/手机推送',
+    labelEn: 'Web Push (Browser / PWA)',
+    labelJa: 'Web Push (ブラウザ/PWA)',
+    protocol: 'RFC 8291 / VAPID',
+    hint: 'Background-less Android Edge/Chrome & desktop push via Service Worker + VAPID',
+  },
 };
 
 export function getChannelLabel(type: ChannelType, locale: Locale): string {
@@ -86,6 +93,7 @@ export function getChannelLabel(type: ChannelType, locale: Locale): string {
 const dict = {
   'zh-CN': {
     nav: {
+      portal: '我的推送中心',
       dashboard: '概览仪表盘',
       channels: '通知渠道',
       smtp: 'SMTP 中继池',
@@ -175,10 +183,11 @@ const dict = {
       ssoBindSubmit: '验证密码并绑定登录',
       ssoRegisterSubmit: '确认创建新账号并登录',
       ssoRegDisabledHint: '管理员已关闭新用户注册，请绑定已有本地账号；若尚无本地账号，请联系管理员为您创建。',
+      backHome: '返回产品首页',
     },
     dashboard: {
       title: '运行概览',
-      subtitle: '实时投递总量、渠道覆盖率与多节点 SMTP 中继池健康态势。',
+      subtitle: '实时投递总量、渠道覆盖率与 SMTP 免费额度中继池健康态势。',
       sendQuick: '快速测试推送',
       kpiSent: '累计投递次数',
       kpiRate: '投递成功率',
@@ -197,7 +206,7 @@ const dict = {
     },
     channels: {
       title: '通知渠道管理',
-      subtitle: '统一配置企业微信、钉钉、飞书、Telegram、Slack、Bark、Webhook 与 SMTP 池。',
+      subtitle: '统一配置企业微信、钉钉、飞书、Telegram、Slack、Bark、Web Push、Webhook 与 SMTP 池。',
       addChannel: '新增通知渠道',
       editChannel: '编辑通知渠道',
       name: '渠道名称',
@@ -210,7 +219,7 @@ const dict = {
     },
     smtp: {
       title: 'SMTP 中继与故障转移池',
-      subtitle: '自定义多节点 SMTP 中继的发件域名、日/月发送限额与 UTC 自动重置计划，支持随时调整额度与故障自动切换。',
+      subtitle: '接入 Brevo、MailerSend、Resend、SES 或自建 SMTP 节点，按账号实际配额动态配置日/月上限、UTC 自动重置计划与故障转移。',
       addRelay: '添加 SMTP 中继',
       editSchedule: '编辑节点与额度',
       strategyLabel: '路由调度策略',
@@ -223,14 +232,15 @@ const dict = {
       weight: '权重',
       retries: '失败重试',
       unlimited: '不限',
-      simulateFault: '模拟故障',
-      recoverFault: '恢复健康',
       autoResetLabel: '自动重置计划',
       dailyResetTime: '每日重置时间 (UTC)',
       monthlyResetDay: '每月重置日 (UTC 1–28日)',
       beijingEquiv: '对应北京时间',
       nextDailyReset: '下次日重置',
       nextMonthlyReset: '下次月重置',
+      tabRelays: '中继节点与路由',
+      tabInboundQueue: 'SMTP 入站队列与发件人重写',
+      tabAlerts: '异常与额度告警',
     },
     users: {
       title: '多用户与分组配额',
@@ -300,6 +310,7 @@ const dict = {
   },
   'en-US': {
     nav: {
+      portal: 'My Push Portal',
       dashboard: 'Overview',
       channels: 'Channels',
       smtp: 'SMTP Relay Pool',
@@ -389,6 +400,7 @@ const dict = {
       ssoBindSubmit: 'Verify Password & Link Account',
       ssoRegisterSubmit: 'Create Account & Sign In',
       ssoRegDisabledHint: 'New user registration is disabled by your administrator. Bind an existing local account or contact an administrator.',
+      backHome: 'Back to Home',
     },
     dashboard: {
       title: 'Operations Overview',
@@ -411,7 +423,7 @@ const dict = {
     },
     channels: {
       title: 'Notification Channels',
-      subtitle: 'Configure WeCom, DingTalk, Feishu, Telegram, Slack, Bark, PushPlus, Signed Webhooks, and SMTP Pool.',
+      subtitle: 'Configure WeCom, DingTalk, Feishu, Telegram, Slack, Bark, PushPlus, Web Push, Signed Webhooks, and SMTP Pool.',
       addChannel: 'Add Channel',
       editChannel: 'Edit Channel',
       name: 'Channel Name',
@@ -424,7 +436,7 @@ const dict = {
     },
     smtp: {
       title: 'SMTP Relay & Failover Pool',
-      subtitle: 'Configure custom daily/monthly sending quotas, verified senders, and UTC reset schedules across your SMTP relays.',
+      subtitle: 'Connect Brevo, MailerSend, Resend, SES, or custom SMTP relays with editable daily/monthly quotas, UTC auto-reset schedules, and automatic failover.',
       addRelay: 'Add SMTP Relay',
       editSchedule: 'Edit Relay & Quota',
       strategyLabel: 'Routing Strategy',
@@ -437,14 +449,15 @@ const dict = {
       weight: 'Weight',
       retries: 'Retries',
       unlimited: 'Unlimited',
-      simulateFault: 'Simulate Fault',
-      recoverFault: 'Restore Healthy',
       autoResetLabel: 'Auto-Reset Schedule',
       dailyResetTime: 'Daily Reset Time (UTC)',
       monthlyResetDay: 'Monthly Reset Day (UTC 1–28)',
       beijingEquiv: 'Beijing Time (UTC+8)',
       nextDailyReset: 'Next Daily Reset',
       nextMonthlyReset: 'Next Monthly Reset',
+      tabRelays: 'Relay Nodes & Routing',
+      tabInboundQueue: 'SMTP Inbound Queue & Sender Rewrite',
+      tabAlerts: 'Fault & Quota Alerts',
     },
     users: {
       title: 'Users & Group Quotas',
@@ -514,6 +527,7 @@ const dict = {
   },
   'ja-JP': {
     nav: {
+      portal: 'マイ配信ポータル',
       dashboard: '概要',
       channels: '通知チャネル',
       smtp: 'SMTP リレー',
@@ -603,6 +617,7 @@ const dict = {
       ssoBindSubmit: 'パスワード確認して紐付け',
       ssoRegisterSubmit: '新規作成してログイン',
       ssoRegDisabledHint: '管理者により新規登録が無効化されています。既存のローカルアカウントを紐付けるか管理者へご連絡ください。',
+      backHome: 'トップページへ戻る',
     },
     dashboard: {
       title: '運用ダッシュボード',
@@ -625,7 +640,7 @@ const dict = {
     },
     channels: {
       title: '通知チャネル管理',
-      subtitle: 'WeCom・DingTalk・Feishu・Telegram・Slack・Bark・Webhook・SMTP を統合管理します。',
+      subtitle: 'WeCom・DingTalk・Feishu・Telegram・Slack・Bark・Web Push・Webhook・SMTP を統合管理します。',
       addChannel: 'チャネル追加',
       editChannel: 'チャネル編集',
       name: 'チャネル名',
@@ -638,7 +653,7 @@ const dict = {
     },
     smtp: {
       title: 'SMTP リレー・フェイルオーバープール',
-      subtitle: '各 SMTP リレーの送信枠（日次・月次）、送信元アドレス、UTC リセット予定を柔軟に管理します。',
+      subtitle: 'Brevo・MailerSend・Resend・SES・独自 SMTP の日次/月次枠と UTC 自動リセット予定を柔軟に設定し、障害時に自動切替します。',
       addRelay: 'SMTP リレー追加',
       editSchedule: 'ノード・枠を編集',
       strategyLabel: 'ルーティング戦略',
@@ -651,14 +666,15 @@ const dict = {
       weight: '重み',
       retries: 'リトライ',
       unlimited: '無制限',
-      simulateFault: '障害注入',
-      recoverFault: '正常復旧',
       autoResetLabel: '自動リセット予定',
       dailyResetTime: '日次リセット時刻 (UTC)',
       monthlyResetDay: '月次リセット日 (UTC 1–28日)',
       beijingEquiv: '北京時間 (UTC+8)',
       nextDailyReset: '次回日次リセット',
       nextMonthlyReset: '次回月次リセット',
+      tabRelays: 'リレーノード・戦略',
+      tabInboundQueue: 'SMTP 受信キュー・From 書き換え',
+      tabAlerts: '障害・枠アラート',
     },
     users: {
       title: 'ユーザー・グループ枠管理',

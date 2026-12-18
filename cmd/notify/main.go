@@ -211,11 +211,14 @@ func main() {
 		BackupIntervalHours: 24,
 		BackupRetentionDays: 14,
 		SMTPStrategy:        "failover",
-		OAuthIssuer:         strings.TrimSpace(os.Getenv("OAUTH_ISSUER")),
-		OAuthClientID:       strings.TrimSpace(os.Getenv("OAUTH_CLIENT_ID")),
+		OAuthIssuer:         envOr("OAUTH_ISSUER", "https://auth.wimotek.com"),
+		OAuthClientID:       envOr("OAUTH_CLIENT_ID", "wimotek_d56a6c9a7664"),
 		OAuthClientSecret:   os.Getenv("OAUTH_CLIENT_SECRET"),
 		OAuthRedirectURI:    strings.TrimSpace(os.Getenv("OAUTH_REDIRECT_URI")),
 		AllowNewUserReg:     true,
+		VAPIDSubject:        envOr("VAPID_SUBJECT", "mailto:admin@notify.local"),
+		VAPIDPublicKey:      strings.TrimSpace(os.Getenv("VAPID_PUBLIC_KEY")),
+		VAPIDPrivateKey:     strings.TrimSpace(os.Getenv("VAPID_PRIVATE_KEY")),
 	}
 	bootCfg := api.LoadBootstrapConfig(dataDir, envDefaults)
 
@@ -290,10 +293,16 @@ func main() {
 		})
 	})
 
-	// Embedded SPA Web UI (with clean index.html fallback for client routes)
+	// Embedded SPA Web UI (with clean index.html fallback & PWA headers)
 	if sub, err := fs.Sub(embeddedWeb, "web/dist"); err == nil {
 		fileServer := http.FileServer(http.FS(sub))
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/sw.js" {
+				w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+				w.Header().Set("Service-Worker-Allowed", "/")
+			} else if r.URL.Path == "/manifest.webmanifest" {
+				w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+			}
 			clean := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
 			if clean == "" || clean == "." {
 				fileServer.ServeHTTP(w, r)

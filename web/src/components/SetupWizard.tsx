@@ -47,7 +47,7 @@ export function SetupWizard({
 
   const [issuerUrl, setIssuerUrl] = useState(defaultIssuerUrl || window.location.origin);
   const [adminUsername, setAdminUsername] = useState('admin');
-  const [adminEmail, setAdminEmail] = useState('');
+  const [adminEmail, setAdminEmail] = useState('admin@acme-sme.io');
   const [adminPassword, setAdminPassword] = useState('');
 
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -91,7 +91,8 @@ export function SetupWizard({
       setDbTestMsg(`${res.detail} (${res.latencyMs}ms)`);
       onNotify('success', res.detail);
     } catch (err) {
-      setErrors({ db: err instanceof ApiError ? err.message : 'Database connection check failed' });
+      const msg = err instanceof ApiError ? err.message : 'Database connection check failed';
+      setErrors({ db: msg });
     } finally {
       setTestingDb(false);
     }
@@ -127,7 +128,8 @@ export function SetupWizard({
       setRedisTestMsg(res.detail);
       onNotify('success', res.detail);
     } catch (err) {
-      setErrors({ redisAddr: err instanceof ApiError ? err.message : 'Redis test failed' });
+      const msg = err instanceof ApiError ? err.message : 'Redis test failed';
+      setErrors({ redisAddr: msg });
     } finally {
       setTestingRedis(false);
     }
@@ -160,7 +162,8 @@ export function SetupWizard({
       onNotify('success', 'System initialized & install.lock created');
       onComplete(res);
     } catch (err) {
-      setErrors({ submit: err instanceof ApiError ? err.message : 'Setup failed' });
+      const msg = err instanceof ApiError ? err.message : 'Setup failed';
+      setErrors({ submit: msg });
     } finally {
       setSubmitting(false);
     }
@@ -206,13 +209,16 @@ export function SetupWizard({
       </header>
 
       <main className="mx-auto max-w-5xl px-6 py-10">
-        <div className="mb-8">
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            {t.wizard.title}
-          </h1>
-          <p className="mt-1.5 max-w-2xl text-sm text-slate-600 dark:text-slate-400">{t.wizard.subtitle}</p>
+        <div className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+          <div>
+            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+              {t.wizard.title}
+            </h1>
+            <p className="mt-1.5 max-w-2xl text-sm text-slate-600 dark:text-slate-400">{t.wizard.subtitle}</p>
+          </div>
         </div>
 
+        {/* Stepper */}
         <nav aria-label="Setup steps" className="mb-8 grid grid-cols-2 gap-3 sm:grid-cols-4">
           {steps.map((s) => {
             const Icon = s.icon;
@@ -249,6 +255,7 @@ export function SetupWizard({
           })}
         </nav>
 
+        {/* Wizard Panel */}
         <form
           onSubmit={handleFinish}
           className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8 dark:border-slate-800 dark:bg-slate-900"
@@ -269,7 +276,9 @@ export function SetupWizard({
                   }`}
                 >
                   <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.wizard.dbSqlite}</div>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">{t.wizard.dbSqliteDesc}</p>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                    {t.wizard.dbSqliteDesc}
+                  </p>
                 </button>
                 <button
                   type="button"
@@ -284,7 +293,9 @@ export function SetupWizard({
                   }`}
                 >
                   <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.wizard.dbMysql}</div>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">{t.wizard.dbMysqlDesc}</p>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                    {t.wizard.dbMysqlDesc}
+                  </p>
                 </button>
               </div>
 
@@ -293,41 +304,96 @@ export function SetupWizard({
                   <label htmlFor="sqlite-path" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
                     {t.wizard.sqlitePath}
                   </label>
-                  <input id="sqlite-path" type="text" value={sqlitePath} onChange={(e) => setSqlitePath(e.target.value)} className={`${inputBase} font-mono`} />
+                  <input
+                    id="sqlite-path"
+                    type="text"
+                    value={sqlitePath}
+                    onChange={(e) => setSqlitePath(e.target.value)}
+                    className={`${inputBase} font-mono`}
+                  />
                   {errors.sqlitePath && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.sqlitePath}</p>}
                 </div>
               ) : (
                 <div className="space-y-4">
                   <div>
-                    <label htmlFor="mysql-host" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.mysqlHost}</label>
-                    <input id="mysql-host" type="text" value={mysqlHost} onChange={(e) => setMysqlHost(e.target.value)} className={inputBase} />
+                    <label htmlFor="mysql-host" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {t.wizard.mysqlHost}
+                    </label>
+                    <input
+                      id="mysql-host"
+                      type="text"
+                      value={mysqlHost}
+                      onChange={(e) => setMysqlHost(e.target.value)}
+                      className={inputBase}
+                    />
                     {errors.mysqlHost && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.mysqlHost}</p>}
                   </div>
                   <div>
-                    <label htmlFor="mysql-port" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.mysqlPort}</label>
-                    <input id="mysql-port" type="text" value={mysqlPort} onChange={(e) => setMysqlPort(e.target.value)} className={`${inputBase} font-mono tabular-nums`} />
+                    <label htmlFor="mysql-port" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {t.wizard.mysqlPort}
+                    </label>
+                    <input
+                      id="mysql-port"
+                      type="text"
+                      value={mysqlPort}
+                      onChange={(e) => setMysqlPort(e.target.value)}
+                      className={`${inputBase} font-mono tabular-nums`}
+                    />
                     {errors.mysqlPort && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.mysqlPort}</p>}
                   </div>
                   <div>
-                    <label htmlFor="mysql-user" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.mysqlUser}</label>
-                    <input id="mysql-user" type="text" value={mysqlUser} onChange={(e) => setMysqlUser(e.target.value)} className={inputBase} />
+                    <label htmlFor="mysql-user" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {t.wizard.mysqlUser}
+                    </label>
+                    <input
+                      id="mysql-user"
+                      type="text"
+                      value={mysqlUser}
+                      onChange={(e) => setMysqlUser(e.target.value)}
+                      className={inputBase}
+                    />
+                    {errors.mysqlUser && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.mysqlUser}</p>}
                   </div>
                   <div>
-                    <label htmlFor="mysql-pass" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.mysqlPassword}</label>
-                    <input id="mysql-pass" type="password" value={mysqlPassword} onChange={(e) => setMysqlPassword(e.target.value)} className={inputBase} />
+                    <label htmlFor="mysql-pass" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {t.wizard.mysqlPassword}
+                    </label>
+                    <input
+                      id="mysql-pass"
+                      type="password"
+                      value={mysqlPassword}
+                      onChange={(e) => setMysqlPassword(e.target.value)}
+                      className={inputBase}
+                    />
                   </div>
                   <div>
-                    <label htmlFor="mysql-db" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.mysqlDb}</label>
-                    <input id="mysql-db" type="text" value={mysqlDb} onChange={(e) => setMysqlDb(e.target.value)} className={inputBase} />
+                    <label htmlFor="mysql-db" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {t.wizard.mysqlDb}
+                    </label>
+                    <input
+                      id="mysql-db"
+                      type="text"
+                      value={mysqlDb}
+                      onChange={(e) => setMysqlDb(e.target.value)}
+                      className={inputBase}
+                    />
+                    {errors.mysqlDb && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.mysqlDb}</p>}
                   </div>
                 </div>
               )}
 
               <div className="flex flex-wrap items-center gap-3 pt-1">
-                <button type="button" disabled={testingDb} onClick={handleTestDb} className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
+                <button
+                  type="button"
+                  disabled={testingDb}
+                  onClick={handleTestDb}
+                  className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                >
                   {testingDb ? t.common.loading : t.wizard.testConnection}
                 </button>
-                {dbTestMsg && <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">{dbTestMsg}</span>}
+                {dbTestMsg && (
+                  <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">{dbTestMsg}</span>
+                )}
                 {errors.db && <span className="text-xs font-medium text-rose-600 dark:text-rose-400">{errors.db}</span>}
               </div>
             </div>
@@ -340,13 +406,30 @@ export function SetupWizard({
                 <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">{t.wizard.redisDesc}</p>
               </div>
               <div className="flex flex-wrap gap-3">
-                <button type="button" onClick={() => setUseRedis(false)} className={`rounded-md border px-4 py-2 text-xs font-semibold whitespace-nowrap ${!useRedis ? 'border-blue-600 bg-blue-600 text-white' : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}`}>
+                <button
+                  type="button"
+                  onClick={() => setUseRedis(false)}
+                  className={`rounded-md border px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    !useRedis
+                      ? 'border-blue-600 bg-blue-600 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
                   {t.wizard.skipRedis}
                 </button>
-                <button type="button" onClick={() => setUseRedis(true)} className={`rounded-md border px-4 py-2 text-xs font-semibold whitespace-nowrap ${useRedis ? 'border-blue-600 bg-blue-600 text-white' : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}`}>
+                <button
+                  type="button"
+                  onClick={() => setUseRedis(true)}
+                  className={`rounded-md border px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    useRedis
+                      ? 'border-blue-600 bg-blue-600 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
                   {t.wizard.useRedis}
                 </button>
               </div>
+
               {useRedis && (
                 <div className="space-y-4">
                   <div>
@@ -369,7 +452,9 @@ export function SetupWizard({
                       className={`${inputBase} font-mono`}
                     />
                     <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">{t.wizard.redisAddrHint}</p>
-                    {errors.redisAddr && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.redisAddr}</p>}
+                    {errors.redisAddr && (
+                      <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.redisAddr}</p>
+                    )}
                   </div>
 
                   <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -448,7 +533,9 @@ export function SetupWizard({
                     >
                       {testingRedis ? t.common.loading : t.wizard.testConnection}
                     </button>
-                    {redisTestMsg && <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">{redisTestMsg}</span>}
+                    {redisTestMsg && (
+                      <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">{redisTestMsg}</span>
+                    )}
                   </div>
                 </div>
               )}
@@ -458,8 +545,17 @@ export function SetupWizard({
           {step === 3 && (
             <div className="space-y-4">
               <div>
-                <label htmlFor="issuer-url" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.issuerLabel}</label>
-                <input id="issuer-url" type="url" value={issuerUrl} onChange={(e) => setIssuerUrl(e.target.value)} className={`${inputBase} font-mono`} />
+                <label htmlFor="issuer-url" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.wizard.issuerLabel}
+                </label>
+                <input
+                  id="issuer-url"
+                  type="url"
+                  value={issuerUrl}
+                  onChange={(e) => setIssuerUrl(e.target.value)}
+                  placeholder="https://notify.example.com"
+                  className={`${inputBase} font-mono`}
+                />
                 <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">{t.wizard.issuerHint}</p>
                 {errors.issuerUrl && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.issuerUrl}</p>}
               </div>
@@ -469,19 +565,50 @@ export function SetupWizard({
           {step === 4 && (
             <div className="space-y-4">
               <div>
-                <label htmlFor="admin-user" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.adminUser}</label>
-                <input id="admin-user" type="text" value={adminUsername} onChange={(e) => setAdminUsername(e.target.value)} className={inputBase} />
-                {errors.adminUsername && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.adminUsername}</p>}
+                <label htmlFor="admin-user" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.wizard.adminUser}
+                </label>
+                <input
+                  id="admin-user"
+                  type="text"
+                  value={adminUsername}
+                  onChange={(e) => setAdminUsername(e.target.value)}
+                  className={inputBase}
+                />
+                {errors.adminUsername && (
+                  <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.adminUsername}</p>
+                )}
               </div>
               <div>
-                <label htmlFor="admin-email" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.adminEmail}</label>
-                <input id="admin-email" type="email" value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} className={inputBase} />
-                {errors.adminEmail && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.adminEmail}</p>}
+                <label htmlFor="admin-email" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.wizard.adminEmail}
+                </label>
+                <input
+                  id="admin-email"
+                  type="email"
+                  value={adminEmail}
+                  onChange={(e) => setAdminEmail(e.target.value)}
+                  className={inputBase}
+                />
+                {errors.adminEmail && (
+                  <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.adminEmail}</p>
+                )}
               </div>
               <div>
-                <label htmlFor="admin-pass" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.adminPass}</label>
-                <input id="admin-pass" type="password" value={adminPassword} onChange={(e) => setAdminPassword(e.target.value)} className={inputBase} />
-                {errors.adminPassword && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.adminPassword}</p>}
+                <label htmlFor="admin-pass" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.wizard.adminPass}
+                </label>
+                <input
+                  id="admin-pass"
+                  type="password"
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className={inputBase}
+                />
+                {errors.adminPassword && (
+                  <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.adminPassword}</p>
+                )}
               </div>
               <div className="flex items-center gap-2 pt-2 text-xs text-slate-600 dark:text-slate-400">
                 <Lock className="h-3.5 w-3.5 shrink-0 text-slate-500" />
@@ -491,16 +618,31 @@ export function SetupWizard({
             </div>
           )}
 
+          {/* Footer actions */}
           <div className="mt-8 flex items-center justify-between border-t border-slate-200 pt-5 dark:border-slate-800">
-            <button type="button" disabled={step === 1} onClick={() => setStep((prev) => (prev > 1 ? ((prev - 1) as 1 | 2 | 3 | 4) : prev))} className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+            <button
+              type="button"
+              disabled={step === 1}
+              onClick={() => setStep((prev) => (prev > 1 ? ((prev - 1) as 1 | 2 | 3 | 4) : prev))}
+              className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
               {t.wizard.prev}
             </button>
+
             {step < 4 ? (
-              <button type="button" onClick={handleNext} className="rounded-md bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap">
+              <button
+                type="button"
+                onClick={handleNext}
+                className="rounded-md bg-blue-600 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap"
+              >
                 {t.wizard.next}
               </button>
             ) : (
-              <button type="submit" disabled={submitting} className="rounded-md bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap">
+              <button
+                type="submit"
+                disabled={submitting}
+                className="rounded-md bg-blue-600 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
+              >
                 {submitting ? t.common.loading : t.wizard.finish}
               </button>
             )}

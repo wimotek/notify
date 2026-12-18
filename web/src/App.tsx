@@ -7,6 +7,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  Send,
   Server,
   Settings,
   Sun,
@@ -21,6 +22,10 @@ import type {
   Locale,
   NotificationChannel,
   PendingOAuthProfile,
+  RelayAlertPolicy,
+  RelayIncidentAlert,
+  SmtpInboundConfig,
+  SmtpQueueItem,
   SmtpRelay,
   SmtpRoutingStrategy,
   SystemConfig,
@@ -29,13 +34,16 @@ import type {
   ToastType,
   UserAccount,
   UserGroup,
+  UserPortalPayload,
 } from './types/notify';
 import { getDict, LOCALE_LABELS } from './lib/i18n';
 import { dismissToastById, enqueueToast } from './lib/toastQueue';
 import { apiRequest, setAuthToken } from './lib/api';
 import { ToastContainer } from './components/ToastContainer';
 import { SetupWizard } from './components/SetupWizard';
+import { LandingView } from './components/LandingView';
 import { LoginView } from './components/LoginView';
+import { UserPortalView } from './components/UserPortalView';
 import { DashboardView } from './components/DashboardView';
 import { ChannelsView } from './components/ChannelsView';
 import { SmtpPoolView } from './components/SmtpPoolView';
@@ -44,7 +52,15 @@ import { PlaygroundView } from './components/PlaygroundView';
 import { LogsView } from './components/LogsView';
 import { SystemView } from './components/SystemView';
 
-type NavTab = 'dashboard' | 'channels' | 'smtp' | 'users' | 'playground' | 'logs' | 'system';
+type NavTab =
+  | 'portal'
+  | 'dashboard'
+  | 'channels'
+  | 'smtp'
+  | 'users'
+  | 'playground'
+  | 'logs'
+  | 'system';
 
 export default function App() {
   const [locale, setLocale] = useState<Locale>(() => {
@@ -54,7 +70,8 @@ export default function App() {
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = typeof window !== 'undefined' ? window.localStorage.getItem('notify_theme') : null;
-    return saved === 'dark' || saved === 'light' ? saved : 'light';
+    if (saved === 'dark' || saved === 'light') return saved;
+    return 'light';
   });
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -62,15 +79,21 @@ export default function App() {
   const [initialized, setInitialized] = useState(false);
   const [defaultIssuerUrl, setDefaultIssuerUrl] = useState('');
 
+  const [publicView, setPublicView] = useState<'landing' | 'login'>('landing');
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
   const [initialPendingOAuth, setInitialPendingOAuth] = useState<PendingOAuthProfile | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  const [portal, setPortal] = useState<UserPortalPayload | null>(null);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [smtpStrategy, setSmtpStrategy] = useState<SmtpRoutingStrategy>('failover');
   const [relays, setRelays] = useState<SmtpRelay[]>([]);
+  const [smtpInboundConfig, setSmtpInboundConfig] = useState<SmtpInboundConfig | null>(null);
+  const [relayAlertPolicy, setRelayAlertPolicy] = useState<RelayAlertPolicy | null>(null);
+  const [relayAlerts, setRelayAlerts] = useState<RelayIncidentAlert[]>([]);
+  const [smtpQueue, setSmtpQueue] = useState<SmtpQueueItem[]>([]);
   const [groups, setGroups] = useState<UserGroup[]>([]);
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [logs, setLogs] = useState<DeliveryLog[]>([]);
@@ -79,11 +102,15 @@ export default function App() {
   const [sendingQuick, setSendingQuick] = useState(false);
 
   const t = getDict(locale);
+  const isAdmin = currentUser?.role === 'super_admin' || currentUser?.role === 'admin';
 
   useEffect(() => {
     const root = document.documentElement;
-    if (theme === 'dark') root.classList.add('dark');
-    else root.classList.remove('dark');
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
     window.localStorage.setItem('notify_theme', theme);
   }, [theme]);
 
@@ -92,7 +119,9 @@ export default function App() {
     window.localStorage.setItem('notify_locale', locale);
   }, [locale]);
 
-  const toggleTheme = useCallback(() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark')), []);
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   const notify = useCallback((type: ToastType, message: string, detail?: string) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -103,35 +132,80 @@ export default function App() {
     setToasts((prev) => dismissToastById(prev, id));
   }, []);
 
-  const refreshWorkspace = useCallback(async () => {
-    const [dashRes, chRes, smtpRes, grpRes, usrRes, logRes, sysRes] = await Promise.all([
+  const refreshWorkspace = useCallback(async (roleOverride?: UserAccount['role']) => {
+    let effectiveRole = roleOverride;
+    try {
+      const portalRes = await apiRequest<UserPortalPayload>('/api/me/portal');
+      setPortal(portalRes);
+      effectiveRole = roleOverride || portalRes.user.role;
+    } catch {
+      // Continue loading admin endpoints even if portal endpoint returns an error
+    }
+    const isEffectiveAdmin = effectiveRole === 'super_admin' || effectiveRole === 'admin';
+
+    if (!isEffectiveAdmin) {
+      const logRes = await apiRequest<{ logs: DeliveryLog[] }>('/api/logs');
+      setLogs(Array.isArray(logRes.logs) ? logRes.logs : []);
+      return;
+    }
+
+    const results = await Promise.allSettled([
       apiRequest<DashboardSummary>('/api/dashboard'),
       apiRequest<{ channels: NotificationChannel[] }>('/api/channels'),
-      apiRequest<{ strategy: SmtpRoutingStrategy; relays: SmtpRelay[] }>('/api/smtp'),
+      apiRequest<{
+        strategy: SmtpRoutingStrategy;
+        relays: SmtpRelay[];
+        inboundConfig?: SmtpInboundConfig;
+        alertPolicy?: RelayAlertPolicy;
+        alerts?: RelayIncidentAlert[];
+        queue?: SmtpQueueItem[];
+      }>('/api/smtp'),
       apiRequest<{ groups: UserGroup[] }>('/api/groups'),
       apiRequest<{ users: UserAccount[] }>('/api/users'),
       apiRequest<{ logs: DeliveryLog[] }>('/api/logs'),
       apiRequest<{ system: SystemConfig; backups: BackupRecord[] }>('/api/system'),
     ]);
-    setSummary(dashRes);
-    setChannels(chRes.channels);
-    setSmtpStrategy(smtpRes.strategy);
-    setRelays(smtpRes.relays);
-    setGroups(grpRes.groups);
-    setUsers(usrRes.users);
-    setLogs(logRes.logs);
-    setSystem(sysRes.system);
-    setBackups(sysRes.backups);
+
+    if (results[0].status === 'fulfilled') setSummary(results[0].value);
+    if (results[1].status === 'fulfilled') {
+      setChannels(Array.isArray(results[1].value.channels) ? results[1].value.channels : []);
+    }
+    if (results[2].status === 'fulfilled') {
+      const smtpRes = results[2].value;
+      setSmtpStrategy(smtpRes.strategy || 'failover');
+      setRelays(Array.isArray(smtpRes.relays) ? smtpRes.relays : []);
+      if (smtpRes.inboundConfig) setSmtpInboundConfig(smtpRes.inboundConfig);
+      if (smtpRes.alertPolicy) setRelayAlertPolicy(smtpRes.alertPolicy);
+      setRelayAlerts(Array.isArray(smtpRes.alerts) ? smtpRes.alerts : []);
+      setSmtpQueue(Array.isArray(smtpRes.queue) ? smtpRes.queue : []);
+    }
+    if (results[3].status === 'fulfilled') {
+      setGroups(Array.isArray(results[3].value.groups) ? results[3].value.groups : []);
+    }
+    if (results[4].status === 'fulfilled') {
+      setUsers(Array.isArray(results[4].value.users) ? results[4].value.users : []);
+    }
+    if (results[5].status === 'fulfilled') {
+      setLogs(Array.isArray(results[5].value.logs) ? results[5].value.logs : []);
+    }
+    if (results[6].status === 'fulfilled') {
+      if (results[6].value.system) setSystem(results[6].value.system);
+      setBackups(Array.isArray(results[6].value.backups) ? results[6].value.backups : []);
+    }
   }, []);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const status = await apiRequest<{ initialized: boolean; issuerUrl: string }>('/api/setup/status');
+        const status = await apiRequest<{
+          initialized: boolean;
+          issuerUrl: string;
+        }>('/api/setup/status');
         if (cancelled) return;
         setInitialized(status.initialized);
-        setDefaultIssuerUrl(status.issuerUrl);
+        setDefaultIssuerUrl(status.issuerUrl || window.location.origin);
+
         if (status.initialized) {
           const authStatus = await apiRequest<{
             authenticated: boolean;
@@ -145,13 +219,15 @@ export default function App() {
             setAuthToken(authStatus.token);
             setCurrentUser(authStatus.user);
             if (authStatus.system) setSystem(authStatus.system);
-            await refreshWorkspace();
+            setActiveTab(authStatus.user.role === 'member' ? 'portal' : 'dashboard');
+            await refreshWorkspace(authStatus.user.role);
           } else if (authStatus.pendingOAuth) {
             setInitialPendingOAuth(authStatus.pendingOAuth);
+            setPublicView('login');
           }
         }
       } catch {
-        // Fallback cleanly
+        // Keep clean fallback
       } finally {
         if (!cancelled) setBootLoading(false);
       }
@@ -161,14 +237,19 @@ export default function App() {
     };
   }, [refreshWorkspace]);
 
-  const handleAuthenticated = async (payload: { token: string; user: UserAccount; system?: SystemConfig }) => {
+  const handleAuthenticated = async (payload: {
+    token: string;
+    user: UserAccount;
+    system?: SystemConfig;
+  }) => {
     setAuthToken(payload.token);
     setInitialized(true);
     setInitialPendingOAuth(null);
     setCurrentUser(payload.user);
     if (payload.system) setSystem(payload.system);
+    setActiveTab(payload.user.role === 'member' ? 'portal' : 'dashboard');
     try {
-      await refreshWorkspace();
+      await refreshWorkspace(payload.user.role);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load workspace');
     }
@@ -184,7 +265,9 @@ export default function App() {
     }
     setAuthToken(null);
     setCurrentUser(null);
+    setPortal(null);
     setInitialPendingOAuth(null);
+    setPublicView('landing');
     setActiveTab('dashboard');
     notify('info', 'Signed out');
     if (sloUrl && window.top === window.self) {
@@ -195,7 +278,10 @@ export default function App() {
   const handleQuickTest = async () => {
     setSendingQuick(true);
     try {
-      const res = await apiRequest<{ ok: boolean; logs: DeliveryLog[] }>('/api/v1/notify', {
+      const res = await apiRequest<{
+        ok: boolean;
+        logs: DeliveryLog[];
+      }>('/api/v1/notify', {
         method: 'POST',
         body: {
           source: 'console',
@@ -205,7 +291,7 @@ export default function App() {
           channels: ['smtp'],
         },
       });
-      const relayUsed = res.logs[0]?.smtpRelayUsed;
+      const relayUsed = res.logs?.[0]?.smtpRelayUsed;
       notify('success', 'Quick test delivered', relayUsed ? `Routed via ${relayUsed}` : undefined);
       await refreshWorkspace();
     } catch (err) {
@@ -244,37 +330,60 @@ export default function App() {
     return (
       <>
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
-        <LoginView
-          locale={locale}
-          setLocale={setLocale}
-          theme={theme}
-          toggleTheme={toggleTheme}
-          initialPendingOAuth={initialPendingOAuth}
-          onNotify={notify}
-          onAuthenticated={handleAuthenticated}
-        />
+        {publicView === 'landing' && !initialPendingOAuth ? (
+          <LandingView
+            locale={locale}
+            setLocale={setLocale}
+            theme={theme}
+            toggleTheme={toggleTheme}
+            onOpenLogin={() => setPublicView('login')}
+            onNotify={notify}
+          />
+        ) : (
+          <LoginView
+            locale={locale}
+            setLocale={setLocale}
+            theme={theme}
+            toggleTheme={toggleTheme}
+            initialPendingOAuth={initialPendingOAuth}
+            onNotify={notify}
+            onAuthenticated={handleAuthenticated}
+            onBackHome={() => setPublicView('landing')}
+          />
+        )}
       </>
     );
   }
 
-  const navItems: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-    { id: 'dashboard', label: t.nav.dashboard, icon: LayoutDashboard },
-    { id: 'channels', label: t.nav.channels, icon: Bell },
-    { id: 'smtp', label: t.nav.smtp, icon: Server },
-    { id: 'users', label: t.nav.users, icon: Users },
-    { id: 'playground', label: t.nav.playground, icon: Terminal },
-    { id: 'logs', label: t.nav.logs, icon: FileText },
-    { id: 'system', label: t.nav.system, icon: Settings },
-  ];
+  const navItems: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = isAdmin
+    ? [
+        { id: 'dashboard', label: t.nav.dashboard, icon: LayoutDashboard },
+        { id: 'portal', label: t.nav.portal, icon: Send },
+        { id: 'channels', label: t.nav.channels, icon: Bell },
+        { id: 'smtp', label: t.nav.smtp, icon: Server },
+        { id: 'users', label: t.nav.users, icon: Users },
+        { id: 'playground', label: t.nav.playground, icon: Terminal },
+        { id: 'logs', label: t.nav.logs, icon: FileText },
+        { id: 'system', label: t.nav.system, icon: Settings },
+      ]
+    : [
+        { id: 'portal', label: t.nav.portal, icon: Send },
+        { id: 'playground', label: t.nav.playground, icon: Terminal },
+        { id: 'logs', label: t.nav.logs, icon: FileText },
+      ];
 
-  const activeNavLabel = navItems.find((n) => n.id === activeTab)?.label || t.nav.dashboard;
+  const activeNavLabel = navItems.find((n) => n.id === activeTab)?.label || navItems[0].label;
 
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
 
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" onClick={() => setMobileMenuOpen(false)} aria-hidden="true" />
+        <div
+          className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
       )}
 
       <aside
@@ -288,7 +397,12 @@ export default function App() {
             <Activity className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
             <span className="font-display text-base font-bold tracking-tight whitespace-nowrap">notify</span>
           </div>
-          <button type="button" aria-label="Close navigation" onClick={() => setMobileMenuOpen(false)} className="rounded p-1 text-slate-500 hover:bg-slate-100 lg:hidden dark:hover:bg-slate-800">
+          <button
+            type="button"
+            aria-label="Close navigation"
+            onClick={() => setMobileMenuOpen(false)}
+            className="rounded p-1 text-slate-500 hover:bg-slate-100 lg:hidden dark:hover:bg-slate-800"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -320,9 +434,17 @@ export default function App() {
         </nav>
 
         <div className="border-t border-slate-200 p-4 dark:border-slate-800">
-          <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">{currentUser.displayName}</div>
-          <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">{currentUser.email}</div>
-          <button type="button" onClick={handleLogout} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+          <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+            {currentUser.displayName}
+          </div>
+          <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+            {currentUser.email} · {currentUser.role}
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
             <LogOut className="h-3.5 w-3.5" />
             {t.common.logout}
           </button>
@@ -332,7 +454,12 @@ export default function App() {
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur sm:px-6 dark:border-slate-800 dark:bg-slate-900/95">
           <div className="flex min-w-0 items-center gap-3">
-            <button type="button" aria-label="Open navigation menu" onClick={() => setMobileMenuOpen(true)} className="rounded-md p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800">
+            <button
+              type="button"
+              aria-label="Open navigation menu"
+              onClick={() => setMobileMenuOpen(true)}
+              className="rounded-md p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+            >
               <Menu className="h-4 w-4" />
             </button>
             <div className="flex min-w-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
@@ -343,7 +470,12 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            <select aria-label="Select language" value={locale} onChange={(e) => setLocale(e.target.value as Locale)} className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+            <select
+              aria-label="Select language"
+              value={locale}
+              onChange={(e) => setLocale(e.target.value as Locale)}
+              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
               {(Object.keys(LOCALE_LABELS) as Locale[]).map((code) => (
                 <option key={code} value={code}>
                   {LOCALE_LABELS[code]}
@@ -351,31 +483,86 @@ export default function App() {
               ))}
             </select>
 
-            <button type="button" onClick={toggleTheme} aria-label={theme === 'dark' ? t.common.themeLight : t.common.themeDark} className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? t.common.themeLight : t.common.themeDark}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
               {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
           </div>
         </header>
 
         <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
-          {activeTab === 'dashboard' && (
-            <DashboardView locale={locale} summary={summary} relays={relays} onNavigate={(tab) => setActiveTab(tab as NavTab)} onQuickTest={handleQuickTest} sendingQuick={sendingQuick} />
+          {activeTab === 'portal' && (
+            <UserPortalView locale={locale} portal={portal} onRefresh={refreshWorkspace} onNotify={notify} />
           )}
-          {activeTab === 'channels' && (
+          {activeTab === 'dashboard' && isAdmin && (
+            <DashboardView
+              locale={locale}
+              summary={summary}
+              relays={relays}
+              onNavigate={(tab) => setActiveTab(tab as NavTab)}
+              onQuickTest={handleQuickTest}
+              sendingQuick={sendingQuick}
+            />
+          )}
+          {activeTab === 'channels' && isAdmin && (
             <ChannelsView locale={locale} channels={channels} onRefresh={refreshWorkspace} onNotify={notify} />
           )}
-          {activeTab === 'smtp' && (
-            <SmtpPoolView locale={locale} strategy={smtpStrategy} relays={relays} onRefresh={refreshWorkspace} onNotify={notify} />
+          {activeTab === 'smtp' && isAdmin && (
+            <SmtpPoolView
+              locale={locale}
+              strategy={smtpStrategy}
+              relays={relays}
+              inboundConfig={smtpInboundConfig}
+              alertPolicy={relayAlertPolicy}
+              alerts={relayAlerts}
+              queue={smtpQueue}
+              onRefresh={refreshWorkspace}
+              onNotify={notify}
+            />
           )}
-          {activeTab === 'users' && (
-            <UsersGroupsView locale={locale} groups={groups} users={users} channels={channels} onRefresh={refreshWorkspace} onNotify={notify} />
+          {activeTab === 'users' && isAdmin && (
+            <UsersGroupsView
+              locale={locale}
+              groups={groups}
+              users={users}
+              channels={channels}
+              onRefresh={refreshWorkspace}
+              onNotify={notify}
+            />
           )}
           {activeTab === 'playground' && (
-            <PlaygroundView locale={locale} onRefresh={refreshWorkspace} onNotify={notify} />
+            <PlaygroundView
+              locale={locale}
+              onRefresh={refreshWorkspace}
+              onNotify={notify}
+            />
           )}
           {activeTab === 'logs' && <LogsView locale={locale} logs={logs} />}
-          {activeTab === 'system' && system && (
-            <SystemView locale={locale} system={system} backups={backups} onRefresh={refreshWorkspace} onNotify={notify} />
+          {activeTab === 'system' && isAdmin && (
+            system ? (
+              <SystemView
+                locale={locale}
+                system={system}
+                backups={backups}
+                onRefresh={refreshWorkspace}
+                onNotify={notify}
+              />
+            ) : (
+              <div className="rounded-lg border border-slate-200 bg-white p-8 text-center dark:border-slate-800 dark:bg-slate-900">
+                <p className="text-sm text-slate-600 dark:text-slate-400">{t.common.loading}</p>
+                <button
+                  type="button"
+                  onClick={() => refreshWorkspace(currentUser.role)}
+                  className="mt-4 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  {locale === 'zh-CN' ? '重新加载系统配置' : 'Reload System Configuration'}
+                </button>
+              </div>
+            )
           )}
         </main>
       </div>

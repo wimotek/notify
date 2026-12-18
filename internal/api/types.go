@@ -1,8 +1,11 @@
 package api
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -12,7 +15,7 @@ import (
 )
 
 // BootstrapConfig is persisted to <dataDir>/config.json so restarts reconnect to
-// the exact database and Redis configuration chosen during Setup Wizard or System Settings.
+// the exact database, Redis, SMTP Inbound, Alert Policy, and OAuth configuration.
 type BootstrapConfig struct {
 	Initialized         bool              `json:"initialized"`
 	LockedAt            string            `json:"lockedAt,omitempty"`
@@ -24,11 +27,106 @@ type BootstrapConfig struct {
 	BackupIntervalHours int               `json:"backupIntervalHours"`
 	BackupRetentionDays int               `json:"backupRetentionDays"`
 	SMTPStrategy        string            `json:"smtpStrategy"`
+	SMTPInbound         SMTPInboundConfig `json:"smtpInbound"`
+	RelayAlertPolicy    RelayAlertPolicy  `json:"relayAlertPolicy"`
 	OAuthIssuer         string            `json:"oauthIssuer"`
 	OAuthClientID       string            `json:"oauthClientId"`
 	OAuthClientSecret   string            `json:"oauthClientSecret,omitempty"`
 	OAuthRedirectURI    string            `json:"oauthRedirectUri"`
 	AllowNewUserReg     bool              `json:"allowNewUserRegistration"`
+	VAPIDSubject        string            `json:"vapidSubject,omitempty"`
+	VAPIDPublicKey      string            `json:"vapidPublicKey,omitempty"`
+	VAPIDPrivateKey     string            `json:"vapidPrivateKey,omitempty"`
+}
+
+type SMTPInboundConfig struct {
+	Enabled           bool   `json:"enabled"`
+	ListenHost        string `json:"listenHost"`
+	StartTLSPort      int    `json:"starttlsPort"`
+	SMTPSPort         int    `json:"smtpsPort"`
+	SenderRewriteMode string `json:"senderRewriteMode"`
+	MaxQueueRetries   int    `json:"maxQueueRetries"`
+}
+
+type RelayAlertPolicy struct {
+	Enabled             bool     `json:"enabled"`
+	AlertChannels       []string `json:"alertChannels"`
+	AdminRecipients     string   `json:"adminRecipients"`
+	QuotaWarningPercent int      `json:"quotaWarningPercent"`
+	OnQuotaExhausted    bool     `json:"onQuotaExhausted"`
+	OnRelayFailure      bool     `json:"onRelayFailure"`
+	OnAllRelaysDown     bool     `json:"onAllRelaysDown"`
+	CooldownMinutes     int      `json:"cooldownMinutes"`
+}
+
+type RelayIncidentAlert struct {
+	ID               string   `json:"id"`
+	Severity         string   `json:"severity"`
+	EventType        string   `json:"eventType"`
+	RelayID          string   `json:"relayId,omitempty"`
+	RelayName        string   `json:"relayName,omitempty"`
+	Title            string   `json:"title"`
+	Message          string   `json:"message"`
+	NotifiedChannels []string `json:"notifiedChannels"`
+	Acknowledged     bool     `json:"acknowledged"`
+	CreatedAt        string   `json:"createdAt"`
+}
+
+type SenderRewriteResult struct {
+	Mode          string `json:"mode"`
+	ClientFrom    string `json:"clientFrom"`
+	EnvelopeFrom  string `json:"envelopeFrom"`
+	HeaderFrom    string `json:"headerFrom"`
+	ReplyTo       string `json:"replyTo,omitempty"`
+	XOriginalFrom string `json:"xOriginalFrom,omitempty"`
+	Rewritten     bool   `json:"rewritten"`
+	Reason        string `json:"reason"`
+}
+
+type SMTPQueueItem struct {
+	ID             string               `json:"id"`
+	UserID         string               `json:"userId"`
+	Username       string               `json:"username"`
+	ClientApp      string               `json:"clientApp"`
+	ClientFrom     string               `json:"clientFrom"`
+	ClientFromName string               `json:"clientFromName,omitempty"`
+	To             string               `json:"to"`
+	Subject        string               `json:"subject"`
+	Body           string               `json:"body"`
+	Status         string               `json:"status"`
+	RetryCount     int                  `json:"retryCount"`
+	MaxRetries     int                  `json:"maxRetries"`
+	RelayUsed      string               `json:"relayUsed,omitempty"`
+	SenderRewrite  *SenderRewriteResult `json:"senderRewrite,omitempty"`
+	Error          string               `json:"error,omitempty"`
+	CreatedAt      string               `json:"createdAt"`
+	ProcessedAt    string               `json:"processedAt,omitempty"`
+}
+
+type StoredWebPushSubscription struct {
+	ID            string `json:"id"`
+	UserID        string `json:"userId"`
+	Endpoint      string `json:"endpoint"`
+	P256dh        string `json:"p256dh"`
+	Auth          string `json:"auth"`
+	GatewayHost   string `json:"gatewayHost"`
+	DeviceLabel   string `json:"deviceLabel"`
+	Browser       string `json:"browser"`
+	CreatedAt     string `json:"createdAt"`
+	LastSuccessAt string `json:"lastSuccessAt,omitempty"`
+	LastError     string `json:"lastError,omitempty"`
+}
+
+type WebPushSubscriptionDTO struct {
+	ID            string `json:"id"`
+	UserID        string `json:"userId"`
+	Endpoint      string `json:"endpoint"`
+	GatewayHost   string `json:"gatewayHost"`
+	DeviceLabel   string `json:"deviceLabel"`
+	Browser       string `json:"browser"`
+	CreatedAt     string `json:"createdAt"`
+	LastSuccessAt string `json:"lastSuccessAt,omitempty"`
+	LastError     string `json:"lastError,omitempty"`
 }
 
 type OAuthConfigDTO struct {
@@ -69,6 +167,8 @@ type SystemConfigDTO struct {
 	TLSCertSubject      string             `json:"tlsCertSubject"`
 	TLSExpiresAt        string             `json:"tlsExpiresAt"`
 	SMTPStrategy        string             `json:"smtpStrategy"`
+	SMTPInbound         SMTPInboundConfig  `json:"smtpInbound"`
+	RelayAlertPolicy    RelayAlertPolicy   `json:"relayAlertPolicy"`
 }
 
 type OAuthIdentity struct {
@@ -81,42 +181,69 @@ type OAuthIdentity struct {
 }
 
 type StoredUser struct {
-	ID                string          `json:"id"`
-	Username          string          `json:"username"`
-	Email             string          `json:"email"`
-	DisplayName       string          `json:"displayName"`
-	PasswordHash      string          `json:"passwordHash"`
-	Role              string          `json:"role"`
-	GroupID           string          `json:"groupId"`
-	PreferredChannels []string        `json:"preferredChannels"`
-	APIKeyPrefix      string          `json:"apiKeyPrefix"`
-	APIKeyMasked      string          `json:"apiKeyMasked"`
-	APIKeyHash        string          `json:"apiKeyHash"`
-	Status            string          `json:"status"`
-	OIDCProvider      string          `json:"oidcProvider,omitempty"`
-	HasLocalPassword  bool            `json:"hasLocalPassword"`
-	OAuthIdentities   []OAuthIdentity `json:"oauthIdentities"`
-	LastLoginAt       string          `json:"lastLoginAt,omitempty"`
-	CreatedAt         string          `json:"createdAt"`
+	ID                     string            `json:"id"`
+	Username               string            `json:"username"`
+	Email                  string            `json:"email"`
+	DisplayName            string            `json:"displayName"`
+	PasswordHash           string            `json:"passwordHash"`
+	Role                   string            `json:"role"`
+	GroupID                string            `json:"groupId"`
+	PreferredChannels      []string          `json:"preferredChannels"`
+	PersonalChannelTargets map[string]string `json:"personalChannelTargets,omitempty"`
+	APIKeyPrefix           string            `json:"apiKeyPrefix"`
+	APIKeyMasked           string            `json:"apiKeyMasked"`
+	APIKeyHash             string            `json:"apiKeyHash"`
+	APIKeyCreatedAt        string            `json:"apiKeyCreatedAt,omitempty"`
+	APIKeyExpiresAt        *string           `json:"apiKeyExpiresAt,omitempty"`
+	SendKeyPrefix          string            `json:"sendKeyPrefix,omitempty"`
+	SendKeyMasked          string            `json:"sendKeyMasked,omitempty"`
+	SendKeyHash            string            `json:"sendKeyHash,omitempty"`
+	SendKeyCreatedAt       string            `json:"sendKeyCreatedAt,omitempty"`
+	SendKeyExpiresAt       *string           `json:"sendKeyExpiresAt,omitempty"`
+	SMTPUsername           string            `json:"smtpUsername,omitempty"`
+	SMTPPasswordPrefix     string            `json:"smtpPasswordPrefix,omitempty"`
+	SMTPPasswordMasked     string            `json:"smtpPasswordMasked,omitempty"`
+	SMTPPasswordHash       string            `json:"smtpPasswordHash,omitempty"`
+	SMTPPasswordCreatedAt  string            `json:"smtpPasswordCreatedAt,omitempty"`
+	SMTPPasswordExpiresAt  *string           `json:"smtpPasswordExpiresAt,omitempty"`
+	Status                 string            `json:"status"`
+	OIDCProvider           string            `json:"oidcProvider,omitempty"`
+	HasLocalPassword       bool              `json:"hasLocalPassword"`
+	OAuthIdentities        []OAuthIdentity   `json:"oauthIdentities"`
+	LastLoginAt            string            `json:"lastLoginAt,omitempty"`
+	CreatedAt              string            `json:"createdAt"`
 }
 
 type UserAccountDTO struct {
-	ID                string          `json:"id"`
-	Username          string          `json:"username"`
-	Email             string          `json:"email"`
-	DisplayName       string          `json:"displayName"`
-	Role              string          `json:"role"`
-	GroupID           string          `json:"groupId"`
-	GroupName         string          `json:"groupName,omitempty"`
-	PreferredChannels []string        `json:"preferredChannels"`
-	APIKeyPrefix      string          `json:"apiKeyPrefix"`
-	APIKeyMasked      string          `json:"apiKeyMasked"`
-	Status            string          `json:"status"`
-	OIDCProvider      string          `json:"oidcProvider,omitempty"`
-	HasLocalPassword  bool            `json:"hasLocalPassword"`
-	OAuthIdentities   []OAuthIdentity `json:"oauthIdentities"`
-	LastLoginAt       string          `json:"lastLoginAt,omitempty"`
-	CreatedAt         string          `json:"createdAt"`
+	ID                     string            `json:"id"`
+	Username               string            `json:"username"`
+	Email                  string            `json:"email"`
+	DisplayName            string            `json:"displayName"`
+	Role                   string            `json:"role"`
+	GroupID                string            `json:"groupId"`
+	GroupName              string            `json:"groupName,omitempty"`
+	PreferredChannels      []string          `json:"preferredChannels"`
+	PersonalChannelTargets map[string]string `json:"personalChannelTargets,omitempty"`
+	APIKeyPrefix           string            `json:"apiKeyPrefix"`
+	APIKeyMasked           string            `json:"apiKeyMasked"`
+	APIKeyCreatedAt        string            `json:"apiKeyCreatedAt,omitempty"`
+	APIKeyExpiresAt        *string           `json:"apiKeyExpiresAt,omitempty"`
+	SendKeyPrefix          string            `json:"sendKeyPrefix,omitempty"`
+	SendKeyMasked          string            `json:"sendKeyMasked,omitempty"`
+	SendKeyCreatedAt       string            `json:"sendKeyCreatedAt,omitempty"`
+	SendKeyExpiresAt       *string           `json:"sendKeyExpiresAt,omitempty"`
+	SMTPUsername           string            `json:"smtpUsername,omitempty"`
+	SMTPPasswordPrefix     string            `json:"smtpPasswordPrefix,omitempty"`
+	SMTPPasswordMasked     string            `json:"smtpPasswordMasked,omitempty"`
+	SMTPPasswordConfigured bool              `json:"smtpPasswordConfigured"`
+	SMTPPasswordCreatedAt  string            `json:"smtpPasswordCreatedAt,omitempty"`
+	SMTPPasswordExpiresAt  *string           `json:"smtpPasswordExpiresAt,omitempty"`
+	Status                 string            `json:"status"`
+	OIDCProvider           string            `json:"oidcProvider,omitempty"`
+	HasLocalPassword       bool              `json:"hasLocalPassword"`
+	OAuthIdentities        []OAuthIdentity   `json:"oauthIdentities"`
+	LastLoginAt            string            `json:"lastLoginAt,omitempty"`
+	CreatedAt              string            `json:"createdAt"`
 }
 
 type UserGroup struct {
@@ -163,67 +290,71 @@ type ChannelDTO struct {
 }
 
 type StoredSMTPRelay struct {
-	ID                  string `json:"id"`
-	Name                string `json:"name"`
-	Provider            string `json:"provider"`
-	Host                string `json:"host"`
-	Port                int    `json:"port"`
-	Username            string `json:"username"`
-	Password            string `json:"password,omitempty"`
-	FromAddress         string `json:"fromAddress"`
-	FromName            string `json:"fromName"`
-	TLSMode             string `json:"tlsMode"`
-	Priority            int    `json:"priority"`
-	Weight              int    `json:"weight"`
-	DailyLimit          int    `json:"dailyLimit"`
-	MonthlyLimit        int    `json:"monthlyLimit"`
-	UsedToday           int    `json:"usedToday"`
-	UsedThisMonth       int    `json:"usedThisMonth"`
-	DailyResetHourUTC   int    `json:"dailyResetHourUtc"`
-	DailyResetMinuteUTC int    `json:"dailyResetMinuteUtc"`
-	MonthlyResetDay     int    `json:"monthlyResetDay"`
-	ResetTimezone       string `json:"resetTimezone"`
-	LastDailyResetAt    string `json:"lastDailyResetAt,omitempty"`
-	LastMonthlyResetAt  string `json:"lastMonthlyResetAt,omitempty"`
-	MaxRetries          int    `json:"maxRetries"`
-	RetryBackoffMs      int    `json:"retryBackoffMs"`
-	Enabled             bool   `json:"enabled"`
-	Status              string `json:"status"`
-	ConsecutiveFailures int    `json:"consecutiveFailures"`
-	LastError           string `json:"lastError,omitempty"`
-	LastUsedAt          string `json:"lastUsedAt,omitempty"`
+	ID                    string   `json:"id"`
+	Name                  string   `json:"name"`
+	Provider              string   `json:"provider"`
+	Host                  string   `json:"host"`
+	Port                  int      `json:"port"`
+	Username              string   `json:"username"`
+	Password              string   `json:"password,omitempty"`
+	FromAddress           string   `json:"fromAddress"`
+	FromName              string   `json:"fromName"`
+	VerifiedDomains       []string `json:"verifiedDomains,omitempty"`
+	SenderRewriteOverride string   `json:"senderRewriteOverride,omitempty"`
+	TLSMode               string   `json:"tlsMode"`
+	Priority              int      `json:"priority"`
+	Weight                int      `json:"weight"`
+	DailyLimit            int      `json:"dailyLimit"`
+	MonthlyLimit          int      `json:"monthlyLimit"`
+	UsedToday             int      `json:"usedToday"`
+	UsedThisMonth         int      `json:"usedThisMonth"`
+	DailyResetHourUTC     int      `json:"dailyResetHourUtc"`
+	DailyResetMinuteUTC   int      `json:"dailyResetMinuteUtc"`
+	MonthlyResetDay       int      `json:"monthlyResetDay"`
+	ResetTimezone         string   `json:"resetTimezone"`
+	LastDailyResetAt      string   `json:"lastDailyResetAt,omitempty"`
+	LastMonthlyResetAt    string   `json:"lastMonthlyResetAt,omitempty"`
+	MaxRetries            int      `json:"maxRetries"`
+	RetryBackoffMs        int      `json:"retryBackoffMs"`
+	Enabled               bool     `json:"enabled"`
+	Status                string   `json:"status"`
+	ConsecutiveFailures   int      `json:"consecutiveFailures"`
+	LastError             string   `json:"lastError,omitempty"`
+	LastUsedAt            string   `json:"lastUsedAt,omitempty"`
 }
 
 type SMTPRelayDTO struct {
-	ID                  string `json:"id"`
-	Name                string `json:"name"`
-	Provider            string `json:"provider"`
-	Host                string `json:"host"`
-	Port                int    `json:"port"`
-	Username            string `json:"username"`
-	HasPassword         bool   `json:"hasPassword"`
-	FromAddress         string `json:"fromAddress"`
-	FromName            string `json:"fromName"`
-	TLSMode             string `json:"tlsMode"`
-	Priority            int    `json:"priority"`
-	Weight              int    `json:"weight"`
-	DailyLimit          int    `json:"dailyLimit"`
-	MonthlyLimit        int    `json:"monthlyLimit"`
-	UsedToday           int    `json:"usedToday"`
-	UsedThisMonth       int    `json:"usedThisMonth"`
-	DailyResetHourUTC   int    `json:"dailyResetHourUtc"`
-	DailyResetMinuteUTC int    `json:"dailyResetMinuteUtc"`
-	MonthlyResetDay     int    `json:"monthlyResetDay"`
-	ResetTimezone       string `json:"resetTimezone"`
-	LastDailyResetAt    string `json:"lastDailyResetAt,omitempty"`
-	LastMonthlyResetAt  string `json:"lastMonthlyResetAt,omitempty"`
-	MaxRetries          int    `json:"maxRetries"`
-	RetryBackoffMs      int    `json:"retryBackoffMs"`
-	Enabled             bool   `json:"enabled"`
-	Status              string `json:"status"`
-	ConsecutiveFailures int    `json:"consecutiveFailures"`
-	LastError           string `json:"lastError,omitempty"`
-	LastUsedAt          string `json:"lastUsedAt,omitempty"`
+	ID                    string   `json:"id"`
+	Name                  string   `json:"name"`
+	Provider              string   `json:"provider"`
+	Host                  string   `json:"host"`
+	Port                  int      `json:"port"`
+	Username              string   `json:"username"`
+	HasPassword           bool     `json:"hasPassword"`
+	FromAddress           string   `json:"fromAddress"`
+	FromName              string   `json:"fromName"`
+	VerifiedDomains       []string `json:"verifiedDomains,omitempty"`
+	SenderRewriteOverride string   `json:"senderRewriteOverride,omitempty"`
+	TLSMode               string   `json:"tlsMode"`
+	Priority              int      `json:"priority"`
+	Weight                int      `json:"weight"`
+	DailyLimit            int      `json:"dailyLimit"`
+	MonthlyLimit          int      `json:"monthlyLimit"`
+	UsedToday             int      `json:"usedToday"`
+	UsedThisMonth         int      `json:"usedThisMonth"`
+	DailyResetHourUTC     int      `json:"dailyResetHourUtc"`
+	DailyResetMinuteUTC   int      `json:"dailyResetMinuteUtc"`
+	MonthlyResetDay       int      `json:"monthlyResetDay"`
+	ResetTimezone         string   `json:"resetTimezone"`
+	LastDailyResetAt      string   `json:"lastDailyResetAt,omitempty"`
+	LastMonthlyResetAt    string   `json:"lastMonthlyResetAt,omitempty"`
+	MaxRetries            int      `json:"maxRetries"`
+	RetryBackoffMs        int      `json:"retryBackoffMs"`
+	Enabled               bool     `json:"enabled"`
+	Status                string   `json:"status"`
+	ConsecutiveFailures   int      `json:"consecutiveFailures"`
+	LastError             string   `json:"lastError,omitempty"`
+	LastUsedAt            string   `json:"lastUsedAt,omitempty"`
 }
 
 type DeliveryAttempt struct {
@@ -236,24 +367,25 @@ type DeliveryAttempt struct {
 }
 
 type DeliveryLog struct {
-	ID                string            `json:"id"`
-	RequestID         string            `json:"requestId"`
-	Source            string            `json:"source"`
-	UserID            string            `json:"userId"`
-	Username          string            `json:"username"`
-	GroupID           string            `json:"groupId"`
-	GroupName         string            `json:"groupName"`
-	Title             string            `json:"title"`
-	Content           string            `json:"content"`
-	Priority          string            `json:"priority"`
-	Recipient         string            `json:"recipient"`
-	ChannelsRequested []string          `json:"channelsRequested"`
-	ChannelUsed       string            `json:"channelUsed"`
-	ChannelName       string            `json:"channelName"`
-	SMTPRelayUsed     string            `json:"smtpRelayUsed,omitempty"`
-	Status            string            `json:"status"`
-	Attempts          []DeliveryAttempt `json:"attempts"`
-	CreatedAt         string            `json:"createdAt"`
+	ID                string               `json:"id"`
+	RequestID         string               `json:"requestId"`
+	Source            string               `json:"source"`
+	UserID            string               `json:"userId"`
+	Username          string               `json:"username"`
+	GroupID           string               `json:"groupId"`
+	GroupName         string               `json:"groupName"`
+	Title             string               `json:"title"`
+	Content           string               `json:"content"`
+	Priority          string               `json:"priority"`
+	Recipient         string               `json:"recipient"`
+	ChannelsRequested []string             `json:"channelsRequested"`
+	ChannelUsed       string               `json:"channelUsed"`
+	ChannelName       string               `json:"channelName"`
+	SMTPRelayUsed     string               `json:"smtpRelayUsed,omitempty"`
+	SenderRewrite     *SenderRewriteResult `json:"senderRewrite,omitempty"`
+	Status            string               `json:"status"`
+	Attempts          []DeliveryAttempt    `json:"attempts"`
+	CreatedAt         string               `json:"createdAt"`
 }
 
 type BackupRecord struct {
@@ -286,24 +418,68 @@ type DashboardSummary struct {
 	DailySMTPCapacity   int               `json:"dailySmtpCapacity"`
 	MonthlySMTPUsed     int               `json:"monthlySmtpUsed"`
 	MonthlySMTPCapacity int               `json:"monthlySmtpCapacity"`
+	QueuedSMTPCount     int               `json:"queuedSmtpCount"`
+	UnackRelayAlerts    int               `json:"unackRelayAlerts"`
 	HourlySeries        []HourlyPoint     `json:"hourlySeries"`
 	ChannelBreakdown    []ChannelMixPoint `json:"channelBreakdown"`
 	RecentLogs          []DeliveryLog     `json:"recentLogs"`
 }
 
 type WorkspaceState struct {
-	Groups   []UserGroup       `json:"groups"`
-	Users    []StoredUser      `json:"users"`
-	Channels []StoredChannel   `json:"channels"`
-	Relays   []StoredSMTPRelay `json:"relays"`
-	Logs     []DeliveryLog     `json:"logs"`
-	Backups  []BackupRecord    `json:"backups"`
+	Groups               []UserGroup                 `json:"groups"`
+	Users                []StoredUser                `json:"users"`
+	Channels             []StoredChannel             `json:"channels"`
+	Relays               []StoredSMTPRelay           `json:"relays"`
+	Logs                 []DeliveryLog               `json:"logs"`
+	Backups              []BackupRecord              `json:"backups"`
+	RelayAlerts          []RelayIncidentAlert        `json:"relayAlerts"`
+	SMTPQueue            []SMTPQueueItem             `json:"smtpQueue"`
+	WebPushSubscriptions []StoredWebPushSubscription `json:"webPushSubscriptions"`
 }
 
 type sessionEntry struct {
 	Token     string
 	UserID    string
 	ExpiresAt time.Time
+}
+
+type pendingOAuthState struct {
+	NonceHash    string
+	CodeVerifier string
+	ReturnTo     string
+	ExpiresAt    time.Time
+}
+
+type pendingOAuthBind struct {
+	Provider    string
+	ProviderSub string
+	Email       string
+	Name        string
+	ExpiresAt   time.Time
+}
+
+func defaultSMTPInboundConfig() SMTPInboundConfig {
+	return SMTPInboundConfig{
+		Enabled:           true,
+		ListenHost:        "0.0.0.0",
+		StartTLSPort:      2587,
+		SMTPSPort:         2465,
+		SenderRewriteMode: "force_relay_sender_preserve_reply_to",
+		MaxQueueRetries:   3,
+	}
+}
+
+func defaultRelayAlertPolicy() RelayAlertPolicy {
+	return RelayAlertPolicy{
+		Enabled:             true,
+		AlertChannels:       []string{"wecom", "webhook"},
+		AdminRecipients:     "",
+		QuotaWarningPercent: 80,
+		OnQuotaExhausted:    true,
+		OnRelayFailure:      true,
+		OnAllRelaysDown:     true,
+		CooldownMinutes:     15,
+	}
 }
 
 func randomHex(nBytes int) string {
@@ -325,11 +501,44 @@ func generateAPIKey() (raw, prefix, masked, hash string) {
 	return
 }
 
+func generateSendKey() (raw, prefix, masked, hash string) {
+	raw = "ntf_send_" + randomHex(16)
+	prefix = raw[:15]
+	masked = prefix + "••••••••" + raw[len(raw)-4:]
+	hash = hashToken(raw)
+	return
+}
+
+func generateSMTPPassword() (raw, prefix, masked, hash string) {
+	raw = "ntf_smtp_" + randomHex(16)
+	prefix = raw[:15]
+	masked = prefix + "••••••••" + raw[len(raw)-4:]
+	hash = hashToken(raw)
+	return
+}
+
+// generateVAPIDKeyPair creates a standard uncompressed P-256 ECDSA key pair for RFC 8291 Web Push.
+func generateVAPIDKeyPair() (pubKey string, privKey string) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", ""
+	}
+	pubBytes := make([]byte, 65)
+	pubBytes[0] = 0x04
+	xBytes := key.PublicKey.X.Bytes()
+	yBytes := key.PublicKey.Y.Bytes()
+	copy(pubBytes[1+(32-len(xBytes)):33], xBytes)
+	copy(pubBytes[33+(32-len(yBytes)):65], yBytes)
+	privBytes := make([]byte, 32)
+	dBytes := key.D.Bytes()
+	copy(privBytes[32-len(dBytes):], dBytes)
+	return base64.RawURLEncoding.EncodeToString(pubBytes), base64.RawURLEncoding.EncodeToString(privBytes)
+}
+
 func maskDSN(driver, dsn string) string {
 	if driver != "mysql" {
 		return dsn
 	}
-	// Format: user:pass@tcp(host:port)/db?...
 	at := strings.Index(dsn, "@")
 	if at <= 0 {
 		return dsn

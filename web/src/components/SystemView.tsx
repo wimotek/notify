@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Copy, Database, HardDrive, KeyRound, ShieldCheck } from 'lucide-react';
 import type { BackupRecord, Locale, SystemConfig, ToastType } from '../types/notify';
 import { getDict } from '../lib/i18n';
@@ -7,14 +7,19 @@ import { apiRequest } from '../lib/api';
 interface SystemViewProps {
   locale: Locale;
   system: SystemConfig;
-  backups: BackupRecord[];
+  backups: BackupRecord[] | null | undefined;
   onRefresh: () => Promise<void>;
   onNotify: (type: ToastType, message: string, detail?: string) => void;
 }
 
 export function SystemView({ locale, system, backups, onRefresh, onNotify }: SystemViewProps) {
   const t = getDict(locale);
-  const [issuerUrl, setIssuerUrl] = useState(system.issuerUrl);
+  const isZh = locale === 'zh-CN';
+  const safeBackups = Array.isArray(backups) ? backups : [];
+  const runtimeCallbackUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '';
+
+  const [issuerUrl, setIssuerUrl] = useState(system.issuerUrl || '');
   const [redisAddr, setRedisAddr] = useState(system.redisAddr || '');
   const [redisUsername, setRedisUsername] = useState(system.redisUsername || '');
   const [redisPassword, setRedisPassword] = useState('');
@@ -22,14 +27,14 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
   const [redisTls, setRedisTls] = useState(Boolean(system.redisTls));
   const [redisTestMsg, setRedisTestMsg] = useState<string | null>(null);
   const [testingRedis, setTestingRedis] = useState(false);
-  const [retentionDays, setRetentionDays] = useState(String(system.backupRetentionDays));
-  const [intervalHours, setIntervalHours] = useState(String(system.backupIntervalHours));
+  const [retentionDays, setRetentionDays] = useState(String(system.backupRetentionDays ?? 14));
+  const [intervalHours, setIntervalHours] = useState(String(system.backupIntervalHours ?? 24));
 
   // Strictly the 4 wimotek/OAuth parameters + allowNewUserRegistration switch
   const [oauthIssuer, setOauthIssuer] = useState(system.oauth?.issuer || 'https://auth.wimotek.com');
   const [oauthClientId, setOauthClientId] = useState(system.oauth?.clientId || 'wimotek_d56a6c9a7664');
   const [oauthClientSecret, setOauthClientSecret] = useState('');
-  const [oauthRedirectUri, setOauthRedirectUri] = useState(system.oauth?.redirectUri || '');
+  const [oauthRedirectUri, setOauthRedirectUri] = useState(system.oauth?.redirectUri || runtimeCallbackUrl);
   const [allowNewUserRegistration, setAllowNewUserRegistration] = useState(
     system.oauth?.allowNewUserRegistration !== false
   );
@@ -37,6 +42,20 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
   const [saving, setSaving] = useState(false);
   const [savingOAuth, setSavingOAuth] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
+
+  useEffect(() => {
+    setIssuerUrl(system.issuerUrl || '');
+    setRedisAddr(system.redisAddr || '');
+    setRedisUsername(system.redisUsername || '');
+    setRedisDb(String(system.redisDb ?? 0));
+    setRedisTls(Boolean(system.redisTls));
+    setRetentionDays(String(system.backupRetentionDays ?? 14));
+    setIntervalHours(String(system.backupIntervalHours ?? 24));
+    setOauthIssuer(system.oauth?.issuer || 'https://auth.wimotek.com');
+    setOauthClientId(system.oauth?.clientId || 'wimotek_d56a6c9a7664');
+    setOauthRedirectUri(system.oauth?.redirectUri || runtimeCallbackUrl);
+    setAllowNewUserRegistration(system.oauth?.allowNewUserRegistration !== false);
+  }, [system, runtimeCallbackUrl]);
 
   const handleTestRedis = async () => {
     if (!redisAddr.trim()) {
@@ -255,9 +274,18 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
               type="url"
               value={oauthRedirectUri}
               onChange={(e) => setOauthRedirectUri(e.target.value)}
-              placeholder="https://your-app.example.com/auth/callback"
+              placeholder="https://us2.wimotek.com/auth/callback"
               className={`${inputBase} font-mono`}
             />
+            {runtimeCallbackUrl && oauthRedirectUri !== runtimeCallbackUrl && (
+              <button
+                type="button"
+                onClick={() => setOauthRedirectUri(runtimeCallbackUrl)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap dark:border-blue-900/60 dark:bg-blue-950/50 dark:text-blue-300"
+              >
+                {isZh ? '使用当前域名' : 'Use Current Origin'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -497,18 +525,26 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {backups.map((b) => (
-                <tr key={b.id}>
-                  <td className="px-6 py-3 font-mono text-slate-800 dark:text-slate-200">{b.filename}</td>
-                  <td className="px-4 py-3 font-mono uppercase text-slate-600 dark:text-slate-400">{b.dbDriver}</td>
-                  <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                    {(b.sizeBytes / 1024).toFixed(1)} KB
-                  </td>
-                  <td className="px-6 py-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                    {new Date(b.createdAt).toLocaleString()}
+              {safeBackups.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="px-6 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                    {isZh ? '暂无数据库备份快照，点击右上角按钮立即创建。' : 'No backup snapshots yet. Click Run Backup Now to create one.'}
                   </td>
                 </tr>
-              ))}
+              ) : (
+                safeBackups.map((b) => (
+                  <tr key={b.id}>
+                    <td className="px-6 py-3 font-mono text-slate-800 dark:text-slate-200">{b.filename}</td>
+                    <td className="px-4 py-3 font-mono uppercase text-slate-600 dark:text-slate-400">{b.dbDriver}</td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                      {((b.sizeBytes || 0) / 1024).toFixed(1)} KB
+                    </td>
+                    <td className="px-6 py-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {new Date(b.createdAt).toLocaleString()}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

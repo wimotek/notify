@@ -31,8 +31,12 @@ services:
       # NOTIFY_DATA_DIR: /data        # 可选：数据与自动备份目录（默认 /data）
       # NOTIFY_CERTS_DIR: /certs      # 可选：TLS 证书目录（默认 /certs）
 
-      # ---------- OIDC 配置（可选）----------
-      # NOTIFY_ISSUER_URL: "https://notify.example.com"  # 可选：对外访问的 OIDC Issuer 地址（默认 https://notify.local）
+      # ---------- OIDC & wimotek/OAuth 统一认证配置 ----------
+      # NOTIFY_ISSUER_URL: "https://us2.wimotek.com"               # 可选：对外访问地址（默认 https://notify.local）
+      OAUTH_ISSUER: "https://auth.wimotek.com"                     # wimotek/OAuth Issuer（自动发现 OIDC 端点）
+      OAUTH_CLIENT_ID: "wimotek_d56a6c9a7664"                      # wimotek/OAuth Client ID
+      # OAUTH_CLIENT_SECRET: ""                                    # 服务端密钥（勿暴露至浏览器，也可在后台「系统与部署」中配置）
+      # OAUTH_REDIRECT_URI: "https://us2.wimotek.com/auth/callback" # OAuth 回调地址（需在 auth.wimotek.com 登记一致）
 
       # ---------- 数据库配置（可选，默认内置 SQLite3 WAL）----------
       # NOTIFY_DB_DRIVER: "sqlite3"   # 可选：数据库驱动，支持 sqlite3（默认）或 mysql

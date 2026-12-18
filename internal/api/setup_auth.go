@@ -26,26 +26,31 @@ import (
 const sessionCookieName = "notify_session"
 
 type Server struct {
-	mu       sync.RWMutex
-	dataDir  string
-	certInfo tlsutil.CertInfo
-	cfg      BootstrapConfig
-	database *db.Database
-	cache    *cache.HybridCache
-	state    WorkspaceState
-	sessions map[string]sessionEntry
+	mu           sync.RWMutex
+	dataDir      string
+	certInfo     tlsutil.CertInfo
+	cfg          BootstrapConfig
+	database     *db.Database
+	cache        *cache.HybridCache
+	state        WorkspaceState
+	sessions     map[string]sessionEntry
+	oauthStates  map[string]pendingOAuthState
+	pendingBinds map[string]pendingOAuthBind
 }
 
 func NewServer(dataDir string, certInfo tlsutil.CertInfo, initialCfg BootstrapConfig, database *db.Database, cacheStore *cache.HybridCache) *Server {
 	s := &Server{
-		dataDir:  dataDir,
-		certInfo: certInfo,
-		cfg:      initialCfg,
-		database: database,
-		cache:    cacheStore,
-		sessions: make(map[string]sessionEntry),
+		dataDir:      dataDir,
+		certInfo:     certInfo,
+		cfg:          initialCfg,
+		database:     database,
+		cache:        cacheStore,
+		sessions:     make(map[string]sessionEntry),
+		oauthStates:  make(map[string]pendingOAuthState),
+		pendingBinds: make(map[string]pendingOAuthBind),
 	}
 	s.loadStateLocked()
+	s.ensureVAPIDLocked()
 	s.scanBackupsLocked()
 	return s
 }
@@ -62,6 +67,18 @@ func LoadBootstrapConfig(dataDir string, envDefaults BootstrapConfig) BootstrapC
 	if cfg.SMTPStrategy == "" {
 		cfg.SMTPStrategy = "failover"
 	}
+	if cfg.SMTPInbound.StartTLSPort <= 0 {
+		cfg.SMTPInbound = defaultSMTPInboundConfig()
+	}
+	if cfg.RelayAlertPolicy.QuotaWarningPercent <= 0 {
+		cfg.RelayAlertPolicy = defaultRelayAlertPolicy()
+	}
+	if cfg.OAuthIssuer == "" {
+		cfg.OAuthIssuer = "https://auth.wimotek.com"
+	}
+	if cfg.OAuthClientID == "" {
+		cfg.OAuthClientID = "wimotek_d56a6c9a7664"
+	}
 	cfg.BackupEnabled = true
 	cfg.AllowNewUserReg = true
 
@@ -71,6 +88,40 @@ func LoadBootstrapConfig(dataDir string, envDefaults BootstrapConfig) BootstrapC
 		var saved BootstrapConfig
 		if jErr := json.Unmarshal(raw, &saved); jErr == nil {
 			cfg = saved
+			// Merge env defaults when persisted fields are empty
+			if cfg.OAuthIssuer == "" {
+				cfg.OAuthIssuer = envDefaults.OAuthIssuer
+			}
+			if cfg.OAuthIssuer == "" {
+				cfg.OAuthIssuer = "https://auth.wimotek.com"
+			}
+			if cfg.OAuthClientID == "" {
+				cfg.OAuthClientID = envDefaults.OAuthClientID
+			}
+			if cfg.OAuthClientID == "" {
+				cfg.OAuthClientID = "wimotek_d56a6c9a7664"
+			}
+			if cfg.OAuthClientSecret == "" && envDefaults.OAuthClientSecret != "" {
+				cfg.OAuthClientSecret = envDefaults.OAuthClientSecret
+			}
+			if cfg.OAuthRedirectURI == "" && envDefaults.OAuthRedirectURI != "" {
+				cfg.OAuthRedirectURI = envDefaults.OAuthRedirectURI
+			}
+			if cfg.SMTPInbound.StartTLSPort <= 0 {
+				cfg.SMTPInbound = defaultSMTPInboundConfig()
+			}
+			if cfg.RelayAlertPolicy.QuotaWarningPercent <= 0 {
+				cfg.RelayAlertPolicy = defaultRelayAlertPolicy()
+			}
+			if cfg.VAPIDPublicKey == "" && envDefaults.VAPIDPublicKey != "" {
+				cfg.VAPIDPublicKey = envDefaults.VAPIDPublicKey
+			}
+			if cfg.VAPIDPrivateKey == "" && envDefaults.VAPIDPrivateKey != "" {
+				cfg.VAPIDPrivateKey = envDefaults.VAPIDPrivateKey
+			}
+			if cfg.VAPIDSubject == "" && envDefaults.VAPIDSubject != "" {
+				cfg.VAPIDSubject = envDefaults.VAPIDSubject
+			}
 		}
 	}
 	lockPath := filepath.Join(dataDir, "install.lock")
@@ -149,12 +200,15 @@ func (s *Server) loadStateLocked() {
 	raw, err := os.ReadFile(filepath.Join(s.dataDir, "state.json"))
 	if err != nil || len(raw) == 0 {
 		s.state = WorkspaceState{
-			Groups:   []UserGroup{},
-			Users:    []StoredUser{},
-			Channels: []StoredChannel{},
-			Relays:   []StoredSMTPRelay{},
-			Logs:     []DeliveryLog{},
-			Backups:  []BackupRecord{},
+			Groups:               []UserGroup{},
+			Users:                []StoredUser{},
+			Channels:             []StoredChannel{},
+			Relays:               []StoredSMTPRelay{},
+			Logs:                 []DeliveryLog{},
+			Backups:              []BackupRecord{},
+			RelayAlerts:          []RelayIncidentAlert{},
+			SMTPQueue:            []SMTPQueueItem{},
+			WebPushSubscriptions: []StoredWebPushSubscription{},
 		}
 		return
 	}
@@ -177,6 +231,15 @@ func (s *Server) loadStateLocked() {
 		}
 		if st.Backups == nil {
 			st.Backups = []BackupRecord{}
+		}
+		if st.RelayAlerts == nil {
+			st.RelayAlerts = []RelayIncidentAlert{}
+		}
+		if st.SMTPQueue == nil {
+			st.SMTPQueue = []SMTPQueueItem{}
+		}
+		if st.WebPushSubscriptions == nil {
+			st.WebPushSubscriptions = []StoredWebPushSubscription{}
 		}
 		s.state = st
 	}
@@ -264,11 +327,13 @@ func (s *Server) systemDTOLocked() SystemConfigDTO {
 			RedirectURI:              s.cfg.OAuthRedirectURI,
 			AllowNewUserRegistration: s.cfg.AllowNewUserReg,
 		},
-		SocialProviders: SocialProvidersDTO{},
-		TLSMode:         tlsMode,
-		TLSCertSubject:  s.certInfo.Subject,
-		TLSExpiresAt:    expiresAt,
-		SMTPStrategy:    s.cfg.SMTPStrategy,
+		SocialProviders:  SocialProvidersDTO{},
+		TLSMode:          tlsMode,
+		TLSCertSubject:   s.certInfo.Subject,
+		TLSExpiresAt:     expiresAt,
+		SMTPStrategy:     s.cfg.SMTPStrategy,
+		SMTPInbound:      s.cfg.SMTPInbound,
+		RelayAlertPolicy: s.cfg.RelayAlertPolicy,
 	}
 }
 
@@ -289,22 +354,35 @@ func (s *Server) userDTOLocked(u StoredUser) UserAccountDTO {
 		ids = []OAuthIdentity{}
 	}
 	return UserAccountDTO{
-		ID:                u.ID,
-		Username:          u.Username,
-		Email:             u.Email,
-		DisplayName:       u.DisplayName,
-		Role:              u.Role,
-		GroupID:           u.GroupID,
-		GroupName:         groupName,
-		PreferredChannels: prefs,
-		APIKeyPrefix:      u.APIKeyPrefix,
-		APIKeyMasked:      u.APIKeyMasked,
-		Status:            u.Status,
-		OIDCProvider:      u.OIDCProvider,
-		HasLocalPassword:  u.HasLocalPassword,
-		OAuthIdentities:   ids,
-		LastLoginAt:       u.LastLoginAt,
-		CreatedAt:         u.CreatedAt,
+		ID:                     u.ID,
+		Username:               u.Username,
+		Email:                  u.Email,
+		DisplayName:            u.DisplayName,
+		Role:                   u.Role,
+		GroupID:                u.GroupID,
+		GroupName:              groupName,
+		PreferredChannels:      prefs,
+		PersonalChannelTargets: u.PersonalChannelTargets,
+		APIKeyPrefix:           u.APIKeyPrefix,
+		APIKeyMasked:           u.APIKeyMasked,
+		APIKeyCreatedAt:        u.APIKeyCreatedAt,
+		APIKeyExpiresAt:        u.APIKeyExpiresAt,
+		SendKeyPrefix:          u.SendKeyPrefix,
+		SendKeyMasked:          u.SendKeyMasked,
+		SendKeyCreatedAt:       u.SendKeyCreatedAt,
+		SendKeyExpiresAt:       u.SendKeyExpiresAt,
+		SMTPUsername:           u.SMTPUsername,
+		SMTPPasswordPrefix:     u.SMTPPasswordPrefix,
+		SMTPPasswordMasked:     u.SMTPPasswordMasked,
+		SMTPPasswordConfigured: u.SMTPPasswordHash != "",
+		SMTPPasswordCreatedAt:  u.SMTPPasswordCreatedAt,
+		SMTPPasswordExpiresAt:  u.SMTPPasswordExpiresAt,
+		Status:                 u.Status,
+		OIDCProvider:           u.OIDCProvider,
+		HasLocalPassword:       u.HasLocalPassword,
+		OAuthIdentities:        ids,
+		LastLoginAt:            u.LastLoginAt,
+		CreatedAt:              u.CreatedAt,
 	}
 }
 
@@ -617,6 +695,8 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, apiPrefix, apiMasked, apiHash := generateAPIKey()
+	_, sendPrefix, sendMasked, sendHash := generateSendKey()
+	_, smtpPrefix, smtpMasked, smtpHash := generateSMTPPassword()
 
 	adminGroup := UserGroup{
 		ID:              "grp_admin",
@@ -626,27 +706,37 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		DailyQuota:      0,
 		MonthlyQuota:    0,
 		RateLimitPerMin: 0,
-		AllowedChannels: []string{"smtp", "webhook", "wecom", "dingtalk", "feishu", "telegram", "slack", "bark", "pushplus"},
+		AllowedChannels: []string{"smtp", "webhook", "wecom", "dingtalk", "feishu", "telegram", "slack", "bark", "pushplus", "webpush"},
 		CreatedAt:       now,
 	}
 	adminUser := StoredUser{
-		ID:                "usr_admin",
-		Username:          username,
-		Email:             email,
-		DisplayName:       username,
-		PasswordHash:      string(pwHash),
-		Role:              "super_admin",
-		GroupID:           adminGroup.ID,
-		PreferredChannels: []string{"smtp"},
-		APIKeyPrefix:      apiPrefix,
-		APIKeyMasked:      apiMasked,
-		APIKeyHash:        apiHash,
-		Status:            "active",
-		OIDCProvider:      "local",
-		HasLocalPassword:  true,
-		OAuthIdentities:   []OAuthIdentity{},
-		LastLoginAt:       now,
-		CreatedAt:         now,
+		ID:                    "usr_admin",
+		Username:              username,
+		Email:                 email,
+		DisplayName:           username,
+		PasswordHash:          string(pwHash),
+		Role:                  "super_admin",
+		GroupID:               adminGroup.ID,
+		PreferredChannels:     []string{"smtp"},
+		APIKeyPrefix:          apiPrefix,
+		APIKeyMasked:          apiMasked,
+		APIKeyHash:            apiHash,
+		APIKeyCreatedAt:       now,
+		SendKeyPrefix:         sendPrefix,
+		SendKeyMasked:         sendMasked,
+		SendKeyHash:           sendHash,
+		SendKeyCreatedAt:      now,
+		SMTPUsername:          username,
+		SMTPPasswordPrefix:    smtpPrefix,
+		SMTPPasswordMasked:    smtpMasked,
+		SMTPPasswordHash:      smtpHash,
+		SMTPPasswordCreatedAt: now,
+		Status:                "active",
+		OIDCProvider:          "local",
+		HasLocalPassword:      true,
+		OAuthIdentities:       []OAuthIdentity{},
+		LastLoginAt:           now,
+		CreatedAt:             now,
 	}
 
 	s.mu.Lock()
@@ -799,16 +889,17 @@ func (s *Server) authenticateRequest(r *http.Request, allowAPIKey bool) (StoredU
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	user, token, ok := s.authenticateRequest(r, false)
-	s.mu.RLock()
+	s.mu.Lock()
 	sys := s.systemDTOLocked()
 	if ok {
 		userDTO := s.userDTOLocked(user)
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authenticated": true,
 			"token":         token,
@@ -820,17 +911,47 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	oauthConfigured := s.cfg.OAuthIssuer != "" && s.cfg.OAuthClientID != ""
 	allowReg := s.cfg.AllowNewUserReg
-	s.mu.RUnlock()
+	var pendingPayload any = nil
+	if _, entry, hasPending := s.getPendingBindFromRequestLocked(r); hasPending {
+		pendingPayload = map[string]any{
+			"provider":                 entry.Provider,
+			"providerSub":              entry.ProviderSub,
+			"email":                    entry.Email,
+			"name":                     entry.Name,
+			"allowNewUserRegistration": allowReg,
+			"expiresAt":                entry.ExpiresAt.UTC().Format(time.RFC3339),
+		}
+	}
+	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated":            false,
 		"oauthConfigured":          oauthConfigured,
 		"allowNewUserRegistration": allowReg,
-		"pendingOAuth":             nil,
+		"pendingOAuth":             pendingPayload,
 	})
 }
 
+func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, ok := s.authenticateRequest(r, false)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	s.mu.RLock()
+	dto := s.userDTOLocked(user)
+	sys := s.systemDTOLocked()
+	s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{"user": dto, "system": sys})
+}
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -879,49 +1000,29 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	token := extractToken(r)
+	user, token, ok := s.authenticateRequest(r, false)
+	isOIDC := ok && user.OIDCProvider == "wimotek"
+	if token == "" {
+		token = extractToken(r)
+	}
 	if token != "" {
 		s.mu.Lock()
 		delete(s.sessions, token)
 		s.mu.Unlock()
 	}
 	clearSessionCookie(w, r)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sloUrl": nil})
-}
+	clearPendingBindCookie(w, r)
 
-func (s *Server) handleAuthURL(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
+	var sloURL any = nil
+	if isOIDC {
+		if resolved := s.resolveSLOLogoutURL(r); resolved != "" {
+			sloURL = resolved
+		}
 	}
-	s.mu.RLock()
-	issuer := strings.TrimRight(s.cfg.OAuthIssuer, "/")
-	clientID := s.cfg.OAuthClientID
-	redirectURI := s.cfg.OAuthRedirectURI
-	s.mu.RUnlock()
-
-	if issuer == "" || clientID == "" {
-		writeError(w, http.StatusBadRequest, "OAUTH_ISSUER and OAUTH_CLIENT_ID must be configured in System Settings")
-		return
-	}
-	if redirectURI == "" {
-		redirectURI = s.IssuerURL() + "/auth/callback"
-	}
-	params := url.Values{}
-	params.Set("client_id", clientID)
-	params.Set("redirect_uri", redirectURI)
-	params.Set("response_type", "code")
-	params.Set("scope", "openid profile email")
-	params.Set("state", randomHex(16))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"url": issuer + "/oauth2/authorize?" + params.Encode(),
-	})
-}
-
-func (s *Server) handleOAuthNotReady(w http.ResponseWriter, _ *http.Request) {
-	writeError(w, http.StatusBadRequest, "No pending OIDC verification session")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sloUrl": sloURL})
 }

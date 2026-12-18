@@ -111,6 +111,10 @@ func (c *Client) Discover(ctx context.Context) (*DiscoveryDocument, error) {
 }
 
 func (c *Client) BuildAuthorizeURL(ctx context.Context, state, codeChallenge, prompt string) (string, error) {
+	return c.BuildAuthorizeURLWithOptions(ctx, state, codeChallenge, prompt, "")
+}
+
+func (c *Client) BuildAuthorizeURLWithOptions(ctx context.Context, state, codeChallenge, prompt, maxAge string) (string, error) {
 	doc, err := c.Discover(ctx)
 	if err != nil {
 		return "", err
@@ -125,6 +129,9 @@ func (c *Client) BuildAuthorizeURL(ctx context.Context, state, codeChallenge, pr
 	q.Set("code_challenge_method", "S256")
 	if prompt == "login" || prompt == "consent" || prompt == "select_account" {
 		q.Set("prompt", prompt)
+	}
+	if maxAge == "0" {
+		q.Set("max_age", "0")
 	}
 	return doc.AuthorizationEndpoint + "?" + q.Encode(), nil
 }
