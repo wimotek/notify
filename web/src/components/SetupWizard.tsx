@@ -38,6 +38,10 @@ export function SetupWizard({
 
   const [useRedis, setUseRedis] = useState(false);
   const [redisAddr, setRedisAddr] = useState('127.0.0.1:6379');
+  const [redisUsername, setRedisUsername] = useState('');
+  const [redisPassword, setRedisPassword] = useState('');
+  const [redisDb, setRedisDb] = useState('0');
+  const [redisTls, setRedisTls] = useState(false);
   const [redisTestMsg, setRedisTestMsg] = useState<string | null>(null);
   const [testingRedis, setTestingRedis] = useState(false);
 
@@ -49,6 +53,8 @@ export function SetupWizard({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
 
+  const parsedRedisDb = redisDb.trim() === '' ? 0 : Number(redisDb);
+
   const payloadSnapshot = {
     dbDriver,
     sqlitePath,
@@ -59,6 +65,10 @@ export function SetupWizard({
     mysqlDb,
     useRedis,
     redisAddr,
+    redisUsername,
+    redisPassword,
+    redisDb: parsedRedisDb,
+    redisTls,
     issuerUrl,
     adminUsername,
     adminEmail,
@@ -88,17 +98,31 @@ export function SetupWizard({
   };
 
   const handleTestRedis = async () => {
-    const check = validateSetupStep(2, { useRedis: true, redisAddr });
+    const check = validateSetupStep(2, {
+      useRedis: true,
+      redisAddr,
+      redisUsername,
+      redisPassword,
+      redisDb,
+      redisTls,
+    });
     if (!check.valid) {
       setErrors(check.errors);
       return;
     }
     setErrors({});
+    setRedisTestMsg(null);
     setTestingRedis(true);
     try {
       const res = await apiRequest<{ ok: boolean; detail: string }>('/api/setup/test-redis', {
         method: 'POST',
-        body: { redisAddr },
+        body: {
+          redisAddr: redisAddr.trim(),
+          redisUsername: redisUsername.trim(),
+          redisPassword,
+          redisDb: parsedRedisDb,
+          redisTls,
+        },
       });
       setRedisTestMsg(res.detail);
       onNotify('success', res.detail);
@@ -324,14 +348,104 @@ export function SetupWizard({
                 </button>
               </div>
               {useRedis && (
-                <div className="space-y-3">
+                <div className="space-y-4">
                   <div>
-                    <label htmlFor="redis-addr" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">{t.wizard.redisAddr}</label>
-                    <input id="redis-addr" type="text" value={redisAddr} onChange={(e) => setRedisAddr(e.target.value)} className={`${inputBase} font-mono`} />
+                    <label htmlFor="redis-addr" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {t.wizard.redisAddr}
+                    </label>
+                    <input
+                      id="redis-addr"
+                      type="text"
+                      value={redisAddr}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setRedisAddr(val);
+                        setRedisTestMsg(null);
+                        if (val.trim().toLowerCase().startsWith('rediss://')) {
+                          setRedisTls(true);
+                        }
+                      }}
+                      placeholder="127.0.0.1:6379 或 rediss://default:pass@host:6379/0"
+                      className={`${inputBase} font-mono`}
+                    />
+                    <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">{t.wizard.redisAddrHint}</p>
                     {errors.redisAddr && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.redisAddr}</p>}
                   </div>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <button type="button" disabled={testingRedis} onClick={handleTestRedis} className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
+
+                  <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                    <input
+                      id="redis-tls"
+                      type="checkbox"
+                      checked={redisTls}
+                      onChange={(e) => {
+                        setRedisTls(e.target.checked);
+                        setRedisTestMsg(null);
+                      }}
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                    />
+                    <span>{t.wizard.redisTls}</span>
+                  </label>
+
+                  <div>
+                    <label htmlFor="redis-user" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {t.wizard.redisUsername}
+                    </label>
+                    <input
+                      id="redis-user"
+                      type="text"
+                      value={redisUsername}
+                      onChange={(e) => {
+                        setRedisUsername(e.target.value);
+                        setRedisTestMsg(null);
+                      }}
+                      placeholder="default"
+                      className={`${inputBase} font-mono`}
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="redis-pass" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {t.wizard.redisPassword}
+                    </label>
+                    <input
+                      id="redis-pass"
+                      type="password"
+                      value={redisPassword}
+                      onChange={(e) => {
+                        setRedisPassword(e.target.value);
+                        setRedisTestMsg(null);
+                      }}
+                      placeholder="••••••••"
+                      className={`${inputBase} font-mono`}
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="redis-db" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {t.wizard.redisDb}
+                    </label>
+                    <input
+                      id="redis-db"
+                      type="number"
+                      min={0}
+                      max={15}
+                      value={redisDb}
+                      onChange={(e) => {
+                        setRedisDb(e.target.value);
+                        setRedisTestMsg(null);
+                      }}
+                      className={`${inputBase} font-mono tabular-nums`}
+                    />
+                    {errors.redisDb && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.redisDb}</p>}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      disabled={testingRedis}
+                      onClick={handleTestRedis}
+                      className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                    >
                       {testingRedis ? t.common.loading : t.wizard.testConnection}
                     </button>
                     {redisTestMsg && <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">{redisTestMsg}</span>}

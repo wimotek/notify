@@ -13,10 +13,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/acme/notify/internal/api"
 	"github.com/acme/notify/internal/cache"
 	"github.com/acme/notify/internal/db"
 	"github.com/acme/notify/internal/tlsutil"
@@ -30,6 +32,27 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
 }
 
 func isDisabledValue(v string) bool {
@@ -151,7 +174,6 @@ func main() {
 	certsDir := envOr("NOTIFY_CERTS_DIR", "/certs")
 	httpAddr, httpEnabled := resolveListenAddr("NOTIFY_HTTP_ADDR", "NOTIFY_HTTP_PORT", "NOTIFY_HTTP_ENABLED", "8080")
 	httpsAddr, httpsEnabled := resolveListenAddr("NOTIFY_HTTPS_ADDR", "NOTIFY_HTTPS_PORT", "NOTIFY_HTTPS_ENABLED", "8443")
-	issuerURL := envOr("NOTIFY_ISSUER_URL", "https://notify.local")
 
 	if !httpEnabled && !httpsEnabled {
 		log.Fatal("[notify] both HTTP and HTTPS listeners are disabled; at least one must be enabled")
@@ -174,21 +196,44 @@ func main() {
 		log.Printf("[notify] HTTPS listener disabled; skipping TLS initialization")
 	}
 
-	dbDriver := envOr("NOTIFY_DB_DRIVER", "sqlite3")
-	dbDSN := envOr("NOTIFY_DB_DSN", filepath.Join(dataDir, "notify.db"))
+	envDefaults := api.BootstrapConfig{
+		DBDriver: envOr("NOTIFY_DB_DRIVER", "sqlite3"),
+		DBDSN:    envOr("NOTIFY_DB_DSN", filepath.Join(dataDir, "notify.db")),
+		Redis: cache.RedisConfig{
+			Addr:     strings.TrimSpace(os.Getenv("NOTIFY_REDIS_ADDR")),
+			Username: strings.TrimSpace(os.Getenv("NOTIFY_REDIS_USERNAME")),
+			Password: os.Getenv("NOTIFY_REDIS_PASSWORD"),
+			DB:       envInt("NOTIFY_REDIS_DB", 0),
+			TLS:      envBool("NOTIFY_REDIS_TLS"),
+		},
+		IssuerURL:           envOr("NOTIFY_ISSUER_URL", "https://notify.local"),
+		BackupEnabled:       true,
+		BackupIntervalHours: 24,
+		BackupRetentionDays: 14,
+		SMTPStrategy:        "failover",
+		OAuthIssuer:         strings.TrimSpace(os.Getenv("OAUTH_ISSUER")),
+		OAuthClientID:       strings.TrimSpace(os.Getenv("OAUTH_CLIENT_ID")),
+		OAuthClientSecret:   os.Getenv("OAUTH_CLIENT_SECRET"),
+		OAuthRedirectURI:    strings.TrimSpace(os.Getenv("OAUTH_REDIRECT_URI")),
+		AllowNewUserReg:     true,
+	}
+	bootCfg := api.LoadBootstrapConfig(dataDir, envDefaults)
+
 	database, err := db.Open(ctx, db.Config{
-		Driver:        dbDriver,
-		DSN:           dbDSN,
+		Driver:        bootCfg.DBDriver,
+		DSN:           bootCfg.DBDSN,
 		BackupDir:     filepath.Join(dataDir, "backups"),
-		RetentionDays: 14,
+		RetentionDays: bootCfg.BackupRetentionDays,
 	})
 	if err != nil {
 		log.Fatalf("init database: %v", err)
 	}
 	defer database.DB.Close()
 
-	cacheStore := cache.NewHybridCache(ctx, os.Getenv("NOTIFY_REDIS_ADDR"), os.Getenv("NOTIFY_REDIS_PASSWORD"), database.DB)
-	log.Printf("[notify] Database=%s Cache=%s", database.Driver, cacheStore.Driver())
+	cacheStore := cache.NewHybridCache(ctx, bootCfg.Redis, database.DB)
+	log.Printf("[notify] Database=%s Cache=%s Initialized=%v", database.Driver, cacheStore.Driver(), bootCfg.Initialized)
+
+	apiSrv := api.NewServer(dataDir, certInfo, bootCfg, database, cacheStore)
 
 	// Periodic database backup worker with retention pruning
 	go func() {
@@ -199,7 +244,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if path, bErr := database.RunBackup(ctx); bErr == nil && path != "" {
+				if path, bErr := apiSrv.RunScheduledBackup(ctx); bErr == nil && path != "" {
 					log.Printf("[notify] Scheduled backup written: %s", path)
 				}
 			}
@@ -207,6 +252,8 @@ func main() {
 	}()
 
 	mux := http.NewServeMux()
+	apiSrv.RegisterRoutes(mux)
+
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpStatus := httpAddr
 		if !httpEnabled {
@@ -219,8 +266,8 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status": "ok",
-			"db":     database.Driver,
-			"cache":  cacheStore.Driver(),
+			"db":     apiSrv.DBDriver(),
+			"cache":  apiSrv.CacheDriver(),
 			"tls":    certInfo.Mode,
 			"http":   httpStatus,
 			"https":  httpsStatus,
@@ -229,6 +276,7 @@ func main() {
 
 	// Built-in OIDC Provider Discovery Document
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		issuerURL := apiSrv.IssuerURL()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"issuer":                                issuerURL,
@@ -242,9 +290,24 @@ func main() {
 		})
 	})
 
-	// Embedded SPA Web UI
+	// Embedded SPA Web UI (with clean index.html fallback for client routes)
 	if sub, err := fs.Sub(embeddedWeb, "web/dist"); err == nil {
-		mux.Handle("/", http.FileServer(http.FS(sub)))
+		fileServer := http.FileServer(http.FS(sub))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			clean := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
+			if clean == "" || clean == "." {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			if _, statErr := fs.Stat(sub, clean); statErr == nil {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			// SPA fallback to index.html
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/"
+			fileServer.ServeHTTP(w, r2)
+		})
 	}
 
 	var httpSrv *http.Server

@@ -7,7 +7,7 @@
 - **单二进制轻量化部署**：Go 后端内嵌前端静态资源（`go:embed`），无外部 CGO 依赖，内存占用低。
 - **灵活的端口与协议控制**：支持自定义 HTTP / HTTPS 监听端口与绑定地址，并支持按需单独关闭 HTTP 或 HTTPS 端口（内置健康检查自动适配）。
 - **自定义运行权限（PUID / GUID）**：默认以 `1000:1000` 非 Root 权限运行，支持通过 `PUID`、`GUID`（或 `PGID`）匹配宿主机目录权限，完全兼容 `read_only: true` 与 `no-new-privileges:true`。
-- **零配置存储与可选扩展**：默认内置 SQLite3（WAL 模式 + 每日自动快照备份保留 14 天）与 SQL Cache，可按需切换至 MySQL 与 Redis。
+- **零配置存储与可选扩展**：默认内置 SQLite3（WAL 模式 + 每日自动快照备份保留 14 天）与 SQL Cache，安装向导及后台均支持一键测试连接，按需切换 MySQL 与 Redis（支持 `host:port`、`redis://`、`rediss://` TLS、ACL 用户名、密码与 DB 编号）。
 - **开箱即用 TLS**：支持只读挂载自定义证书；未挂载时自动在内存生成 ECDSA P-256 自签名证书（关闭 HTTPS 时自动跳过证书初始化）。
 - **SMTP 中继池与多通道**：支持故障转移（Failover）、加权轮询（Weighted Round Robin）、最低用量优先（Least Used）及按 UTC 自动重置配额；支持 Webhook 签名推送（带 SSRF 防护）、内置 OIDC 发现端点与 MCP JSON-RPC 2.0 接口。
 
@@ -56,8 +56,11 @@ services:
       # NOTIFY_ISSUER_URL: "https://notify.example.com"
       # NOTIFY_DB_DRIVER: "sqlite3"
       # NOTIFY_DB_DSN: "/data/notify.db"
-      # NOTIFY_REDIS_ADDR: "redis:6379"
-      # NOTIFY_REDIS_PASSWORD: ""
+      # NOTIFY_REDIS_ADDR: "redis:6379"       # 支持 host:port、redis:// 或 rediss:// (TLS)
+      # NOTIFY_REDIS_USERNAME: ""             # 可选：Redis ACL 用户名
+      # NOTIFY_REDIS_PASSWORD: ""             # 可选：Redis 密码
+      # NOTIFY_REDIS_DB: "0"                  # 可选：数据库编号（0-15）
+      # NOTIFY_REDIS_TLS: "false"             # 可选：显式启用 TLS（rediss:// 自动启用）
     volumes:
       - ./data:/data
       # 可选：只读挂载宿主机 TLS 证书
@@ -204,8 +207,11 @@ id
 | `NOTIFY_ISSUER_URL` | `https://notify.local` | 是 | OIDC Discovery 文档对外公布的 Issuer URL |
 | `NOTIFY_DB_DRIVER` | `sqlite3` | 是 | 数据库类型：`sqlite3`（默认）或 `mysql` |
 | `NOTIFY_DB_DSN` | `/data/notify.db` | 是 | 数据库 DSN（MySQL 示例：`user:pass@tcp(host:3306)/notify?parseTime=true`） |
-| `NOTIFY_REDIS_ADDR` | *(未设置)* | 是 | 可选 Redis 地址（如 `redis:6379`）；留空则自动使用内置 SQL Cache |
-| `NOTIFY_REDIS_PASSWORD` | *(空)* | 是 | 可选 Redis 密码 |
+| `NOTIFY_REDIS_ADDR` | *(未设置)* | 是 | 可选 Redis 地址或连接串（支持 `host:port`、`redis://`、`rediss://` TLS）；留空自动回退 SQL Cache |
+| `NOTIFY_REDIS_USERNAME` | *(空)* | 是 | 可选 Redis ACL 用户名（如 Redis 6+ 的 `default`） |
+| `NOTIFY_REDIS_PASSWORD` | *(空)* | 是 | 可选 Redis 密码（若连接串已含密码，此项可覆盖） |
+| `NOTIFY_REDIS_DB` | `0` | 是 | 可选 Redis 数据库编号（`0`–`15`） |
+| `NOTIFY_REDIS_TLS` | `false` | 是 | 设为 `true` 强制启用 TLS 1.2+ 连接（使用 `rediss://` 时自动启用） |
 
 ---
 

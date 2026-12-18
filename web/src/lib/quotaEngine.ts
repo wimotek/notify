@@ -64,6 +64,29 @@ export interface SetupValidationResult {
   errors: Record<string, string>;
 }
 
+export function isValidRedisAddress(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('://')) {
+    if (!lower.startsWith('redis://') && !lower.startsWith('rediss://')) {
+      return false;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      return (parsed.protocol === 'redis:' || parsed.protocol === 'rediss:') && Boolean(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+  const idx = trimmed.lastIndexOf(':');
+  if (idx <= 0 || idx === trimmed.length - 1) return false;
+  const host = trimmed.slice(0, idx);
+  if (!host || /\s/.test(host)) return false;
+  const port = Number(trimmed.slice(idx + 1));
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 export function validateSetupStep(
   step: 1 | 2 | 3 | 4,
   payload: {
@@ -75,6 +98,10 @@ export function validateSetupStep(
     mysqlDb?: string;
     useRedis?: boolean;
     redisAddr?: string;
+    redisUsername?: string;
+    redisPassword?: string;
+    redisDb?: number | string;
+    redisTls?: boolean;
     issuerUrl?: string;
     adminUsername?: string;
     adminEmail?: string;
@@ -98,8 +125,14 @@ export function validateSetupStep(
   }
 
   if (step === 2 && payload.useRedis) {
-    if (!payload.redisAddr?.trim() || !payload.redisAddr.includes(':')) {
-      errors.redisAddr = 'Redis address must be host:port (e.g. 127.0.0.1:6379)';
+    if (!payload.redisAddr?.trim() || !isValidRedisAddress(payload.redisAddr)) {
+      errors.redisAddr = 'Enter host:port or a valid redis:// / rediss:// URL';
+    }
+    if (payload.redisDb !== undefined && payload.redisDb !== '') {
+      const dbNum = Number(payload.redisDb);
+      if (!Number.isInteger(dbNum) || dbNum < 0 || dbNum > 15) {
+        errors.redisDb = 'Redis DB index must be an integer between 0 and 15';
+      }
     }
   }
 

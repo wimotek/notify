@@ -178,6 +178,10 @@ export interface SystemConfig {
   backupRetentionDays: number;
   cacheDriver: 'redis' | 'sql_cache';
   redisAddr?: string;
+  redisUsername?: string;
+  redisHasPassword?: boolean;
+  redisDb?: number;
+  redisTls?: boolean;
   issuerUrl: string;
   oidcEnabled: boolean;
   oauth: OAuthConfig;

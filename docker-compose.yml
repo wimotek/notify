@@ -39,8 +39,12 @@ services:
       # NOTIFY_DB_DSN: "/data/notify.db"  # 可选：数据库连接串（MySQL 示例：user:pass@tcp(mysql:3306)/notify?parseTime=true）
 
       # ---------- Redis 缓存配置（可选，不配置则自动使用内置 SQL Cache）----------
-      # NOTIFY_REDIS_ADDR: "redis:6379"   # 可选：Redis 地址
+      # 支持 host:port、redis:// 与 rediss:// (TLS 加密，如 Upstash / 云 Redis)；也可在首次安装向导或后台配置
+      # NOTIFY_REDIS_ADDR: "redis:6379"   # 可选：Redis 地址或连接串（如 rediss://default:pass@host:6379/0）
+      # NOTIFY_REDIS_USERNAME: ""         # 可选：Redis ACL 用户名（Redis 6+ 常用 default）
       # NOTIFY_REDIS_PASSWORD: ""         # 可选：Redis 密码
+      # NOTIFY_REDIS_DB: "0"              # 可选：Redis 数据库编号（0-15，默认 0）
+      # NOTIFY_REDIS_TLS: "false"         # 可选：设为 true 强制启用 TLS 加密连接（rediss:// 会自动启用）
     volumes:
       - ./data:/data
       # 可选：只读挂载宿主机 TLS 证书（支持 fullchain.pem + privkey.pem、fullchain + prikey 或 cert.pem + key.pem）

@@ -16,6 +16,12 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
   const t = getDict(locale);
   const [issuerUrl, setIssuerUrl] = useState(system.issuerUrl);
   const [redisAddr, setRedisAddr] = useState(system.redisAddr || '');
+  const [redisUsername, setRedisUsername] = useState(system.redisUsername || '');
+  const [redisPassword, setRedisPassword] = useState('');
+  const [redisDb, setRedisDb] = useState(String(system.redisDb ?? 0));
+  const [redisTls, setRedisTls] = useState(Boolean(system.redisTls));
+  const [redisTestMsg, setRedisTestMsg] = useState<string | null>(null);
+  const [testingRedis, setTestingRedis] = useState(false);
   const [retentionDays, setRetentionDays] = useState(String(system.backupRetentionDays));
   const [intervalHours, setIntervalHours] = useState(String(system.backupIntervalHours));
 
@@ -32,6 +38,33 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
   const [savingOAuth, setSavingOAuth] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
 
+  const handleTestRedis = async () => {
+    if (!redisAddr.trim()) {
+      onNotify('warning', 'Please enter a Redis address or redis(s):// URL first');
+      return;
+    }
+    setTestingRedis(true);
+    setRedisTestMsg(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; detail: string }>('/api/system/test-redis', {
+        method: 'POST',
+        body: {
+          redisAddr: redisAddr.trim(),
+          redisUsername: redisUsername.trim(),
+          redisPassword,
+          redisDb: Math.min(15, Math.max(0, Number(redisDb) || 0)),
+          redisTls,
+        },
+      });
+      setRedisTestMsg(res.detail);
+      onNotify('success', res.detail);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Redis connection test failed');
+    } finally {
+      setTestingRedis(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -41,11 +74,16 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
         body: {
           issuerUrl: issuerUrl.trim(),
           redisAddr: redisAddr.trim(),
+          redisUsername: redisUsername.trim(),
+          redisPassword: redisPassword || undefined,
+          redisDb: Math.min(15, Math.max(0, Number(redisDb) || 0)),
+          redisTls,
           cacheDriver: redisAddr.trim() ? 'redis' : 'sql_cache',
           backupRetentionDays: Math.max(1, Number(retentionDays) || 14),
           backupIntervalHours: Math.max(1, Number(intervalHours) || 24),
         },
       });
+      setRedisPassword('');
       onNotify('success', 'System architecture settings saved');
       await onRefresh();
     } catch (err) {
@@ -125,7 +163,9 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
             <span>{t.system.cacheSection}</span>
           </div>
           <div className="mt-2 font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-            {system.cacheDriver === 'redis' ? `Redis (${system.redisAddr})` : 'SQL Cache (Auto Fallback)'}
+            {system.cacheDriver === 'redis'
+              ? `Redis${system.redisTls ? ' TLS' : ''} (${system.redisAddr})`
+              : 'SQL Cache (Auto Fallback)'}
           </div>
           <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
             OIDC Discovery: <code className="font-mono">/.well-known/openid-configuration</code>
@@ -141,7 +181,7 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
             {system.tlsMode === 'mounted_certs' ? '/certs:ro Mounted TLS' : 'Self-Signed ECDSA P-256'}
           </div>
           <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            Non-root UID 10001 · /data RW · /certs RO
+            Configurable PUID/GUID (default 1000:1000) · /data RW · /certs RO
           </p>
         </div>
       </div>
@@ -288,11 +328,105 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
             id="sys-redis"
             type="text"
             value={redisAddr}
-            onChange={(e) => setRedisAddr(e.target.value)}
-            placeholder="127.0.0.1:6379"
+            onChange={(e) => {
+              const val = e.target.value;
+              setRedisAddr(val);
+              setRedisTestMsg(null);
+              if (val.trim().toLowerCase().startsWith('rediss://')) {
+                setRedisTls(true);
+              }
+            }}
+            placeholder="127.0.0.1:6379 或 rediss://default:pass@host:6379/0"
             className={`${inputBase} font-mono`}
           />
         </div>
+
+        {redisAddr.trim() !== '' && (
+          <div className="space-y-3 rounded-md border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+              <input
+                id="sys-redis-tls"
+                type="checkbox"
+                checked={redisTls}
+                onChange={(e) => {
+                  setRedisTls(e.target.checked);
+                  setRedisTestMsg(null);
+                }}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+              />
+              <span>{t.system.redisTls}</span>
+            </label>
+
+            <div>
+              <label htmlFor="sys-redis-user" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                {t.system.redisUsername}
+              </label>
+              <input
+                id="sys-redis-user"
+                type="text"
+                value={redisUsername}
+                onChange={(e) => {
+                  setRedisUsername(e.target.value);
+                  setRedisTestMsg(null);
+                }}
+                placeholder="default"
+                className={`${inputBase} font-mono`}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sys-redis-pass" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                {t.system.redisPassword}{' '}
+                {system.redisHasPassword && (
+                  <span className="font-normal text-slate-500 dark:text-slate-400">(Configured)</span>
+                )}
+              </label>
+              <input
+                id="sys-redis-pass"
+                type="password"
+                value={redisPassword}
+                onChange={(e) => {
+                  setRedisPassword(e.target.value);
+                  setRedisTestMsg(null);
+                }}
+                placeholder={system.redisHasPassword ? '••••••••••••••••' : '••••••••'}
+                className={`${inputBase} font-mono`}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sys-redis-db" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                {t.system.redisDb}
+              </label>
+              <input
+                id="sys-redis-db"
+                type="number"
+                min={0}
+                max={15}
+                value={redisDb}
+                onChange={(e) => {
+                  setRedisDb(e.target.value);
+                  setRedisTestMsg(null);
+                }}
+                className={`${inputBase} font-mono tabular-nums`}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="button"
+                disabled={testingRedis}
+                onClick={handleTestRedis}
+                className="rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              >
+                {testingRedis ? t.common.loading : t.system.testRedis}
+              </button>
+              {redisTestMsg && (
+                <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">{redisTestMsg}</span>
+              )}
+            </div>
+          </div>
+        )}
 
         <div>
           <label htmlFor="sys-interval" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
