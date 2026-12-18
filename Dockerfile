@@ -16,11 +16,10 @@ RUN npm run build
 FROM golang:1.24-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum* ./
-COPY main.go ./
-COPY internal/ ./internal/
+COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
-COPY --from=web-builder /web/dist ./cmd/notify/web/dist
 RUN go mod tidy && go mod download
+COPY --from=web-builder /web/dist ./cmd/notify/web/dist
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/notify ./cmd/notify
 
