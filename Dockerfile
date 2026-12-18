@@ -14,14 +14,23 @@ RUN npm run build
 # Stage 2: Build static Go binary with go:embed
 # ==========================================
 FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS go-builder
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
+ARG TARGETVARIANT
 WORKDIR /src
 COPY go.mod go.sum* ./
 COPY . .
 COPY --from=web-builder /src/web/dist ./cmd/notify/web/dist
 RUN go mod tidy && go mod download
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+RUN set -eu; \
+    OS="${TARGETOS:-$(go env GOOS)}"; \
+    ARCH="${TARGETARCH:-$(go env GOARCH)}"; \
+    VARIANT="${TARGETVARIANT:-}"; \
+    echo "Building notify for ${OS}/${ARCH}${VARIANT:+/${VARIANT}}"; \
+    if [ "${ARCH}" = "arm" ] && [ -n "${VARIANT}" ]; then \
+      export GOARM="${VARIANT#v}"; \
+    fi; \
+    CGO_ENABLED=0 GOOS="${OS}" GOARCH="${ARCH}" \
     go build -trimpath -ldflags="-s -w" -o /out/notify ./cmd/notify
 
 # Stage 3: Minimal Hardened Runtime (Pure-Go PUID/GUID drop default 1000:1000, /data RW, /certs RO)
