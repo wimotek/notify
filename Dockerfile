@@ -3,23 +3,24 @@
 # ==========================================
 # Stage 1: Build pure production Web UI
 # ==========================================
-FROM node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci --no-audit; else npm install --no-audit; fi
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 COPY web/ ./
 RUN npm run build
 
 # ==========================================
 # Stage 2: Build static Go binary with go:embed
 # ==========================================
-FROM golang:1.24-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS go-builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 WORKDIR /src
 COPY go.mod go.sum* ./
 COPY . .
-COPY --from=web-builder /src/web/dist ./web/dist
+COPY --from=web-builder /src/web/dist ./cmd/notify/web/dist
 RUN go mod tidy && go mod download
-COPY --from=web-builder /web/dist ./cmd/notify/web/dist
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/notify ./cmd/notify
 
