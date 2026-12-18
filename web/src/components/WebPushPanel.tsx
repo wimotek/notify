@@ -177,6 +177,10 @@ export function WebPushPanel({
       await onRefresh();
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Web Push test failed';
+      if (err instanceof ApiError && err.payload && typeof err.payload === 'object') {
+        const failedLogs = (err.payload as { logs?: DeliveryLog[] }).logs;
+        if (failedLogs?.[0]) setLastTrace(failedLogs[0]);
+      }
       setErrorBanner(msg);
       onNotify('error', msg);
       await onRefresh();

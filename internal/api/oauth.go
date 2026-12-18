@@ -480,7 +480,7 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		PasswordHash:          "",
 		Role:                  "member", // Always non-admin role for self-registration
 		GroupID:               groupID,
-		PreferredChannels:     []string{"smtp"},
+		PreferredChannels:     []string{},
 		APIKeyPrefix:          apiPrefix,
 		APIKeyMasked:          apiMasked,
 		APIKeyHash:            apiHash,

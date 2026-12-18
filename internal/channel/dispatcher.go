@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -89,6 +90,13 @@ func sendJSONRequest(ctx context.Context, method, targetURL, secret string, payl
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		bodySnippet := ""
+		if raw, rErr := io.ReadAll(io.LimitReader(resp.Body, 300)); rErr == nil {
+			bodySnippet = strings.TrimSpace(string(raw))
+		}
+		if bodySnippet != "" {
+			return fmt.Errorf("upstream returned HTTP %d: %s", resp.StatusCode, bodySnippet)
+		}
 		return fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
 	}
 	return nil

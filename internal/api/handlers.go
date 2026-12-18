@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -327,7 +328,8 @@ func (s *Server) handleChannelsCollection(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
@@ -336,29 +338,78 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 	id := parts[0]
 
 	if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		s.mu.RLock()
+		var targetCh *StoredChannel
+		hasEnabledRelay := s.hasEnabledSMTPLocked()
 		for i := range s.state.Channels {
 			if s.state.Channels[i].ID == id {
-				ch := &s.state.Channels[i]
-				now := time.Now().UTC().Format(time.RFC3339)
-				if ch.Type != "smtp" && ch.Type != "webpush" {
-					if err := channel.DispatchChannel(r.Context(), ch.Type, ch.Config, ch.SecretValue, "[notify] Channel Verification", "Channel connectivity test from notify console.", "normal"); err != nil {
-						ch.LastTestedAt = now
-						ch.LastStatus = "error"
-						_ = s.saveStateLocked()
-						writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": err.Error()})
-						return
-					}
-				}
-				ch.LastTestedAt = now
-				ch.LastStatus = "ok"
-				_ = s.saveStateLocked()
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "detail": fmt.Sprintf("Channel %s verified", ch.Name)})
-				return
+				cp := s.state.Channels[i]
+				targetCh = &cp
+				break
 			}
 		}
-		writeError(w, http.StatusNotFound, "Channel not found")
+		s.mu.RUnlock()
+		if targetCh == nil {
+			writeError(w, http.StatusNotFound, "Channel not found")
+			return
+		}
+
+		now := time.Now().UTC().Format(time.RFC3339)
+		testOK := true
+		testDetail := fmt.Sprintf("Channel %s verified", targetCh.Name)
+
+		switch targetCh.Type {
+		case "webpush":
+			delivered, attempts := s.dispatchWebPushToUser(
+				r.Context(),
+				actor.ID,
+				"[notify] Web Push Test",
+				"Channel connectivity test from notify console.",
+				"high",
+				"test_"+randomHex(4),
+			)
+			if delivered > 0 {
+				testOK = true
+				testDetail = fmt.Sprintf("Delivered to %d/%d subscribed Web Push device(s)", delivered, len(attempts))
+			} else {
+				testOK = false
+				if len(attempts) > 0 {
+					testDetail = attempts[0].Detail
+				} else {
+					testDetail = "No subscribed Web Push devices registered"
+				}
+			}
+		case "smtp":
+			if !hasEnabledRelay {
+				testOK = false
+				testDetail = "No enabled SMTP relay configured in SMTP Relay Pool"
+			} else {
+				testOK = true
+				testDetail = fmt.Sprintf("SMTP pool channel %s ready", targetCh.Name)
+			}
+		default:
+			if err := channel.DispatchChannel(r.Context(), targetCh.Type, targetCh.Config, targetCh.SecretValue, "[notify] Channel Verification", "Channel connectivity test from notify console.", "normal"); err != nil {
+				testOK = false
+				testDetail = err.Error()
+			}
+		}
+
+		s.mu.Lock()
+		for i := range s.state.Channels {
+			if s.state.Channels[i].ID == id {
+				s.state.Channels[i].LastTestedAt = now
+				if testOK {
+					s.state.Channels[i].LastStatus = "ok"
+				} else {
+					s.state.Channels[i].LastStatus = "error"
+				}
+				_ = s.saveStateLocked()
+				break
+			}
+		}
+		s.mu.Unlock()
+
+		writeJSON(w, http.StatusOK, map[string]any{"ok": testOK, "detail": testDetail})
 		return
 	}
 
@@ -719,7 +770,7 @@ func (s *Server) handleGroupsCollection(w http.ResponseWriter, r *http.Request) 
 			req.Slug = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(req.Name), " ", "-"))
 		}
 		if len(req.AllowedChannels) == 0 {
-			req.AllowedChannels = []string{"smtp"}
+			req.AllowedChannels = []string{"smtp", "webpush"}
 		}
 		req.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 		s.mu.Lock()
@@ -1128,35 +1179,197 @@ func (s *Server) handleNotifyDispatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dispatchForActor(w http.ResponseWriter, r *http.Request, actor StoredUser, source, title, content, priority, recipient string, targets []string) {
-	if recipient == "" {
-		recipient = actor.Email
+	anyOK, reqID, logs, errMsg := s.executeDispatchForActor(r.Context(), actor, source, title, content, priority, recipient, targets)
+	status := http.StatusOK
+	if !anyOK {
+		status = http.StatusUnprocessableEntity
 	}
-	if len(targets) == 0 {
-		targets = actor.PreferredChannels
+	resp := map[string]any{
+		"ok":        anyOK,
+		"requestId": reqID,
+		"logs":      logs,
 	}
-	if len(targets) == 0 {
-		targets = []string{"smtp"}
+	if !anyOK && errMsg != "" {
+		resp["error"] = errMsg
 	}
+	writeJSON(w, status, resp)
+}
 
+func (s *Server) executeDispatchForActor(ctx context.Context, actor StoredUser, source, title, content, priority, recipient string, requestedTargets []string) (bool, string, []DeliveryLog, string) {
 	s.mu.RLock()
 	relays := append([]StoredSMTPRelay(nil), s.state.Relays...)
 	channels := append([]StoredChannel(nil), s.state.Channels...)
 	strategy := s.cfg.SMTPStrategy
+	hasEnabledSMTP := s.hasEnabledSMTPLocked()
+	hasWebPushSubs := false
+	for _, sub := range s.state.WebPushSubscriptions {
+		if sub.UserID == actor.ID {
+			hasWebPushSubs = true
+			break
+		}
+	}
 	groupName := ""
+	allowedSet := map[string]bool{}
 	for _, g := range s.state.Groups {
 		if g.ID == actor.GroupID {
 			groupName = g.Name
+			for _, ct := range g.AllowedChannels {
+				allowedSet[ct] = true
+			}
 			break
 		}
 	}
 	s.mu.RUnlock()
 
+	isAllowedType := func(chType string) bool {
+		return len(allowedSet) == 0 || allowedSet[chType]
+	}
+
+	hasDisabledWebPushChannel := false
+	for _, ch := range channels {
+		if ch.Type == "webpush" && !ch.Enabled {
+			hasDisabledWebPushChannel = true
+			break
+		}
+	}
+
+	targets := make([]string, 0)
+	seenTarget := map[string]bool{}
+	addTarget := func(t string) {
+		t = strings.TrimSpace(t)
+		if t == "" || seenTarget[t] {
+			return
+		}
+		seenTarget[t] = true
+		targets = append(targets, t)
+	}
+
+	if len(requestedTargets) > 0 {
+		for _, rt := range requestedTargets {
+			addTarget(rt)
+		}
+	} else {
+		// 1. Resolve user's explicit preferred channels, skipping stale unconfigured SMTP
+		for _, pref := range actor.PreferredChannels {
+			p := strings.TrimSpace(pref)
+			if p == "" {
+				continue
+			}
+			if p == "smtp" {
+				if hasEnabledSMTP && isAllowedType("smtp") {
+					addTarget("smtp")
+				}
+				continue
+			}
+			if p == "webpush" {
+				if !hasDisabledWebPushChannel && isAllowedType("webpush") {
+					addTarget("webpush")
+				}
+				continue
+			}
+			for _, ch := range channels {
+				if !ch.Enabled || !isAllowedType(ch.Type) {
+					continue
+				}
+				if ch.ID == p || ch.Type == p {
+					if ch.Type == "smtp" && !hasEnabledSMTP {
+						continue
+					}
+					addTarget(ch.ID)
+					break
+				}
+			}
+		}
+
+		// 2. Fallback: route to all enabled allowed channels (skipping unconfigured SMTP & unsubscribed Web Push)
+		if len(targets) == 0 {
+			for _, ch := range channels {
+				if !ch.Enabled || !isAllowedType(ch.Type) {
+					continue
+				}
+				if ch.Type == "smtp" && !hasEnabledSMTP {
+					continue
+				}
+				if ch.Type == "webpush" && !hasWebPushSubs {
+					continue
+				}
+				addTarget(ch.ID)
+			}
+			// If user has subscribed Web Push devices but no StoredChannel entry yet
+			if hasWebPushSubs && !hasDisabledWebPushChannel && isAllowedType("webpush") {
+				alreadyHasWP := false
+				for _, t := range targets {
+					if t == "webpush" {
+						alreadyHasWP = true
+						break
+					}
+					for _, ch := range channels {
+						if ch.ID == t && ch.Type == "webpush" {
+							alreadyHasWP = true
+							break
+						}
+					}
+				}
+				if !alreadyHasWP {
+					addTarget("webpush")
+				}
+			}
+		}
+
+		// 3. Final fallback to SMTP only if enabled relays actually exist
+		if len(targets) == 0 && hasEnabledSMTP && isAllowedType("smtp") {
+			addTarget("smtp")
+		}
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	reqID := "req_" + randomHex(6)
+
+	if len(targets) == 0 {
+		return false, reqID, []DeliveryLog{}, "No enabled notification channels available. Please enable a channel (such as Telegram) or subscribe a Web Push device."
+	}
+
+	type channelStatUpdate struct {
+		sentDelta int
+		status    string
+	}
+	chUpdates := map[string]channelStatUpdate{}
+	usedRelayNames := make([]string, 0)
+
 	logs := make([]DeliveryLog, 0, len(targets))
 	anyOK := false
+	errDetails := make([]string, 0)
 
-	for _, chType := range targets {
+	for _, target := range targets {
+		var matched *StoredChannel
+		for i := range channels {
+			if channels[i].ID == target {
+				matched = &channels[i]
+				break
+			}
+		}
+		if matched == nil {
+			for i := range channels {
+				if channels[i].Enabled && channels[i].Type == target {
+					matched = &channels[i]
+					break
+				}
+			}
+		}
+		if matched == nil {
+			for i := range channels {
+				if channels[i].Type == target {
+					matched = &channels[i]
+					break
+				}
+			}
+		}
+
+		resolvedType := target
+		if matched != nil {
+			resolvedType = matched.Type
+		}
+
 		entry := DeliveryLog{
 			ID:                "log_" + randomHex(6),
 			RequestID:         reqID,
@@ -1170,14 +1383,72 @@ func (s *Server) dispatchForActor(w http.ResponseWriter, r *http.Request, actor 
 			Priority:          priority,
 			Recipient:         recipient,
 			ChannelsRequested: targets,
-			ChannelUsed:       chType,
-			ChannelName:       chType,
+			ChannelUsed:       resolvedType,
+			ChannelName:       resolvedType,
 			Status:            "failed",
 			Attempts:          []DeliveryAttempt{},
 			CreatedAt:         now,
 		}
 
-		if chType == "smtp" {
+		if resolvedType == "webpush" {
+			entry.ChannelUsed = "webpush"
+			entry.ChannelName = "Web Push (浏览器 / PWA)"
+			if matched != nil {
+				entry.ChannelName = matched.Name
+			}
+			if matched != nil && !matched.Enabled {
+				detail := "Web Push channel is disabled by administrator"
+				entry.Attempts = append(entry.Attempts, DeliveryAttempt{
+					Attempt:   1,
+					Target:    entry.ChannelName,
+					Status:    "failed",
+					Detail:    detail,
+					Timestamp: now,
+				})
+				errDetails = append(errDetails, fmt.Sprintf("%s: %s", entry.ChannelName, detail))
+			} else {
+				deliveredCount, attempts := s.dispatchWebPushToUser(ctx, actor.ID, title, content, priority, reqID)
+				entry.Attempts = attempts
+				if entry.Recipient == "" {
+					entry.Recipient = fmt.Sprintf("%d/%d Web Push device(s)", deliveredCount, len(attempts))
+				}
+				if deliveredCount > 0 {
+					entry.Status = "delivered"
+					anyOK = true
+					if matched != nil {
+						upd := chUpdates[matched.ID]
+						upd.sentDelta += deliveredCount
+						upd.status = "ok"
+						chUpdates[matched.ID] = upd
+					}
+				} else {
+					if matched != nil {
+						upd := chUpdates[matched.ID]
+						upd.status = "error"
+						chUpdates[matched.ID] = upd
+					}
+					if len(attempts) > 0 {
+						errDetails = append(errDetails, fmt.Sprintf("%s: %s", entry.ChannelName, attempts[0].Detail))
+					} else {
+						errDetails = append(errDetails, fmt.Sprintf("%s: delivery failed", entry.ChannelName))
+					}
+				}
+			}
+		} else if resolvedType == "smtp" {
+			entry.ChannelUsed = "smtp"
+			entry.ChannelName = "SMTP 邮件中继池"
+			if matched != nil {
+				entry.ChannelName = matched.Name
+			}
+			smtpRecipient := recipient
+			if smtpRecipient == "" && matched != nil && actor.PersonalChannelTargets != nil {
+				smtpRecipient = strings.TrimSpace(actor.PersonalChannelTargets[matched.ID])
+			}
+			if smtpRecipient == "" {
+				smtpRecipient = actor.Email
+			}
+			entry.Recipient = smtpRecipient
+
 			poolRelays := make([]*smtppool.Relay, 0, len(relays))
 			for _, rel := range relays {
 				poolRelays = append(poolRelays, &smtppool.Relay{
@@ -1205,7 +1476,7 @@ func (s *Server) dispatchForActor(w http.ResponseWriter, r *http.Request, actor 
 				})
 			}
 			pool := smtppool.NewPool(smtppool.Strategy(strategy), poolRelays)
-			relayUsed, attempts, err := pool.Send(r.Context(), recipient, title, content)
+			relayUsed, attempts, err := pool.Send(ctx, smtpRecipient, title, content)
 			for _, a := range attempts {
 				entry.Attempts = append(entry.Attempts, DeliveryAttempt{
 					Attempt:   a.Attempt,
@@ -1220,56 +1491,115 @@ func (s *Server) dispatchForActor(w http.ResponseWriter, r *http.Request, actor 
 				entry.Status = "delivered"
 				entry.SMTPRelayUsed = relayUsed
 				anyOK = true
-			} else if len(entry.Attempts) == 0 {
-				entry.Attempts = append(entry.Attempts, DeliveryAttempt{
-					Attempt:   1,
-					Target:    "SMTP Pool",
-					Status:    "failed",
-					Detail:    err.Error(),
-					Timestamp: now,
-				})
+				usedRelayNames = append(usedRelayNames, relayUsed)
+				if matched != nil {
+					upd := chUpdates[matched.ID]
+					upd.sentDelta++
+					upd.status = "ok"
+					chUpdates[matched.ID] = upd
+				}
+			} else {
+				if len(entry.Attempts) == 0 {
+					entry.Attempts = append(entry.Attempts, DeliveryAttempt{
+						Attempt:   1,
+						Target:    "SMTP Pool",
+						Status:    "failed",
+						Detail:    err.Error(),
+						Timestamp: now,
+					})
+				}
+				errDetails = append(errDetails, fmt.Sprintf("%s: %s", entry.ChannelName, err.Error()))
 			}
 		} else {
-			var matched *StoredChannel
-			for i := range channels {
-				if channels[i].Enabled && (channels[i].Type == chType || channels[i].ID == chType) {
-					matched = &channels[i]
-					break
-				}
-			}
-			if matched == nil {
+			if matched == nil || !matched.Enabled {
+				detail := "No enabled channel configured for " + target
 				entry.Attempts = append(entry.Attempts, DeliveryAttempt{
 					Attempt:   1,
-					Target:    chType,
+					Target:    target,
 					Status:    "failed",
-					Detail:    "No enabled channel configured for type " + chType,
+					Detail:    detail,
 					Timestamp: now,
 				})
+				errDetails = append(errDetails, detail)
 			} else {
 				entry.ChannelUsed = matched.Type
 				entry.ChannelName = matched.Name
+
+				effectiveCfg := make(map[string]string, len(matched.Config)+1)
+				for k, v := range matched.Config {
+					effectiveCfg[k] = v
+				}
+				effectiveSecret := matched.SecretValue
+				personalTarget := ""
+				if actor.PersonalChannelTargets != nil {
+					personalTarget = strings.TrimSpace(actor.PersonalChannelTargets[matched.ID])
+				}
+				if personalTarget != "" {
+					switch matched.Type {
+					case "telegram":
+						effectiveCfg["chatId"] = personalTarget
+					case "bark":
+						effectiveSecret = personalTarget
+					case "pushplus":
+						effectiveCfg["topic"] = personalTarget
+					case "slack":
+						if strings.HasPrefix(personalTarget, "http://") || strings.HasPrefix(personalTarget, "https://") {
+							effectiveCfg["webhookUrl"] = personalTarget
+						} else {
+							effectiveCfg["channel"] = personalTarget
+						}
+					case "wecom", "dingtalk", "feishu":
+						if strings.HasPrefix(personalTarget, "http://") || strings.HasPrefix(personalTarget, "https://") {
+							effectiveCfg["webhookUrl"] = personalTarget
+						}
+					default:
+						if strings.HasPrefix(personalTarget, "http://") || strings.HasPrefix(personalTarget, "https://") {
+							effectiveCfg["url"] = personalTarget
+						}
+					}
+				}
+				if entry.Recipient == "" {
+					if personalTarget != "" {
+						entry.Recipient = personalTarget
+					} else {
+						entry.Recipient = matched.Name
+					}
+				}
+
 				start := time.Now()
-				err := channel.DispatchChannel(r.Context(), matched.Type, matched.Config, matched.SecretValue, title, content, priority)
+				err := channel.DispatchChannel(ctx, matched.Type, effectiveCfg, effectiveSecret, title, content, priority)
+				latency := time.Since(start).Milliseconds()
+				if latency <= 0 {
+					latency = 1
+				}
 				if err == nil {
 					entry.Status = "delivered"
 					anyOK = true
+					upd := chUpdates[matched.ID]
+					upd.sentDelta++
+					upd.status = "ok"
+					chUpdates[matched.ID] = upd
 					entry.Attempts = append(entry.Attempts, DeliveryAttempt{
 						Attempt:   1,
 						Target:    matched.Name,
 						Status:    "success",
-						LatencyMs: time.Since(start).Milliseconds(),
+						LatencyMs: latency,
 						Detail:    "200 OK",
 						Timestamp: now,
 					})
 				} else {
+					upd := chUpdates[matched.ID]
+					upd.status = "error"
+					chUpdates[matched.ID] = upd
 					entry.Attempts = append(entry.Attempts, DeliveryAttempt{
 						Attempt:   1,
 						Target:    matched.Name,
 						Status:    "failed",
-						LatencyMs: time.Since(start).Milliseconds(),
+						LatencyMs: latency,
 						Detail:    err.Error(),
 						Timestamp: now,
 					})
+					errDetails = append(errDetails, fmt.Sprintf("%s: %s", matched.Name, err.Error()))
 				}
 			}
 		}
@@ -1277,6 +1607,28 @@ func (s *Server) dispatchForActor(w http.ResponseWriter, r *http.Request, actor 
 	}
 
 	s.mu.Lock()
+	for chID, upd := range chUpdates {
+		for i := range s.state.Channels {
+			if s.state.Channels[i].ID == chID {
+				s.state.Channels[i].TotalSent += upd.sentDelta
+				s.state.Channels[i].LastTestedAt = now
+				if upd.status != "" {
+					s.state.Channels[i].LastStatus = upd.status
+				}
+				break
+			}
+		}
+	}
+	for _, rName := range usedRelayNames {
+		for i := range s.state.Relays {
+			if s.state.Relays[i].Name == rName {
+				s.state.Relays[i].UsedToday++
+				s.state.Relays[i].UsedThisMonth++
+				s.state.Relays[i].LastUsedAt = now
+				break
+			}
+		}
+	}
 	s.state.Logs = append(logs, s.state.Logs...)
 	if len(s.state.Logs) > 500 {
 		s.state.Logs = s.state.Logs[:500]
@@ -1284,15 +1636,15 @@ func (s *Server) dispatchForActor(w http.ResponseWriter, r *http.Request, actor 
 	_ = s.saveStateLocked()
 	s.mu.Unlock()
 
-	status := http.StatusOK
+	errMsg := ""
 	if !anyOK {
-		status = http.StatusUnprocessableEntity
+		if len(errDetails) > 0 {
+			errMsg = strings.Join(errDetails, "; ")
+		} else {
+			errMsg = "All notification dispatch attempts failed"
+		}
 	}
-	writeJSON(w, status, map[string]any{
-		"ok":        anyOK,
-		"requestId": reqID,
-		"logs":      logs,
-	})
+	return anyOK, reqID, logs, errMsg
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {

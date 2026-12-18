@@ -51,6 +51,9 @@ func NewServer(dataDir string, certInfo tlsutil.CertInfo, initialCfg BootstrapCo
 	}
 	s.loadStateLocked()
 	s.ensureVAPIDLocked()
+	if s.cfg.Initialized {
+		s.ensureWebPushChannelLocked()
+	}
 	s.scanBackupsLocked()
 	return s
 }
@@ -717,7 +720,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		PasswordHash:          string(pwHash),
 		Role:                  "super_admin",
 		GroupID:               adminGroup.ID,
-		PreferredChannels:     []string{"smtp"},
+		PreferredChannels:     []string{},
 		APIKeyPrefix:          apiPrefix,
 		APIKeyMasked:          apiMasked,
 		APIKeyHash:            apiHash,
@@ -775,6 +778,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 	if s.state.Channels == nil {
 		s.state.Channels = []StoredChannel{}
 	}
+	s.ensureWebPushChannelLocked()
 	if s.state.Relays == nil {
 		s.state.Relays = []StoredSMTPRelay{}
 	}

@@ -235,7 +235,14 @@ export function UserPortalView({ locale, portal, onRefresh, onNotify }: UserPort
 
   useEffect(() => {
     if (!portal) return;
-    setSelectedChannels(portal.user.preferredChannels || []);
+    const rawPrefs = portal.user.preferredChannels || [];
+    const normalized: string[] = [];
+    for (const ch of portal.allowedChannels) {
+      if (rawPrefs.includes(ch.id) || rawPrefs.includes(ch.type)) {
+        normalized.push(ch.id);
+      }
+    }
+    setSelectedChannels(normalized);
     setPersonalTargets(portal.user.personalChannelTargets || {});
     setSmtpUsernameInput(portal.smtpInbound.username || '');
   }, [portal]);
@@ -279,19 +286,26 @@ export function UserPortalView({ locale, portal, onRefresh, onNotify }: UserPort
   const handleSavePreferences = async () => {
     setSavingPrefs(true);
     try {
+      const validIds = portal.allowedChannels
+        .filter((ch) => selectedChannels.includes(ch.id))
+        .map((ch) => ch.id);
       await apiRequest('/api/me/preferences', {
         method: 'PUT',
         body: {
-          preferredChannels: selectedChannels,
+          preferredChannels: validIds,
           personalChannelTargets: personalTargets,
         },
       });
       onNotify(
         'success',
         isEn ? 'Notification channel preferences saved' : '个人通知渠道配置已保存',
-        isEn
-          ? `${selectedChannels.length} channel(s) active for your Push Key & API notifications`
-          : `已启用 ${selectedChannels.length} 个接收渠道，后续推送将自动按此路由`
+        validIds.length > 0
+          ? isEn
+            ? `${validIds.length} channel(s) active for your Push Key & API notifications`
+            : `已启用 ${validIds.length} 个接收渠道，后续推送将自动按此路由`
+          : isEn
+            ? 'Auto-routing enabled across all active channels'
+            : '未单独限定渠道，将自动路由至所有已启用的可用渠道'
       );
       await onRefresh();
     } catch (err) {
@@ -408,7 +422,9 @@ export function UserPortalView({ locale, portal, onRefresh, onNotify }: UserPort
           body: JSON.stringify({ title: skTitle.trim(), content: skDesp.trim() }),
         });
         res = (await resp.json()) as { ok: boolean; logs: DeliveryLog[]; error?: string };
-        if (!resp.ok) throw new Error(res.error || 'Push Key test failed');
+        if (!resp.ok) {
+          throw new ApiError(res.error || `HTTP ${resp.status}`, resp.status, res);
+        }
       } else {
         res = await apiRequest<{ ok: boolean; logs: DeliveryLog[] }>('/api/v1/notify', {
           method: 'POST',
@@ -423,8 +439,13 @@ export function UserPortalView({ locale, portal, onRefresh, onNotify }: UserPort
       await onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Push test failed';
-      setSkTrace(JSON.stringify({ ok: false, error: msg }, null, 2));
+      const detailPayload =
+        err instanceof ApiError && err.payload && typeof err.payload === 'object'
+          ? err.payload
+          : { ok: false, error: msg };
+      setSkTrace(JSON.stringify(detailPayload, null, 2));
       onNotify('error', msg);
+      await onRefresh();
     } finally {
       setSendingSk(false);
     }
@@ -1011,7 +1032,13 @@ export function UserPortalView({ locale, portal, onRefresh, onNotify }: UserPort
           <div className="mt-5 flex items-center justify-between gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
             <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-              {isEn ? 'Synced across Push Key & API' : '立即同步至 Push Key 与 API'}
+              {selectedChannels.length === 0
+                ? isEn
+                  ? 'None checked → auto-routes to all active channels'
+                  : '未勾选时自动投递至所有已启用渠道'
+                : isEn
+                  ? 'Synced across Push Key & API'
+                  : '立即同步至 Push Key 与 API'}
             </span>
             <button
               type="button"

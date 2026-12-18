@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -38,17 +39,59 @@ func (s *Server) ensureUserCredentialsLocked(u *StoredUser) bool {
 }
 
 func (s *Server) ensureVAPIDLocked() {
-	if s.cfg.VAPIDSubject == "" {
-		s.cfg.VAPIDSubject = "mailto:admin@notify.local"
+	changed := false
+	if s.cfg.VAPIDSubject == "" || s.cfg.VAPIDSubject == "mailto:admin@notify.local" {
+		if strings.HasPrefix(s.cfg.IssuerURL, "https://") {
+			s.cfg.VAPIDSubject = s.cfg.IssuerURL
+			changed = true
+		} else if s.cfg.VAPIDSubject == "" {
+			s.cfg.VAPIDSubject = "mailto:admin@notify.local"
+			changed = true
+		}
 	}
 	if s.cfg.VAPIDPublicKey == "" || s.cfg.VAPIDPrivateKey == "" {
 		pub, priv := generateVAPIDKeyPair()
 		if pub != "" && priv != "" {
 			s.cfg.VAPIDPublicKey = pub
 			s.cfg.VAPIDPrivateKey = priv
-			_ = s.saveConfigLocked()
+			changed = true
 		}
 	}
+	if changed {
+		_ = s.saveConfigLocked()
+	}
+}
+
+func (s *Server) hasEnabledSMTPLocked() bool {
+	for _, rel := range s.state.Relays {
+		if rel.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) ensureWebPushChannelLocked() StoredChannel {
+	for _, ch := range s.state.Channels {
+		if ch.Type == "webpush" {
+			return ch
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	wp := StoredChannel{
+		ID:      "ch_webpush_builtin",
+		Name:    "Web Push (浏览器 / PWA)",
+		Type:    "webpush",
+		Enabled: true,
+		Config: map[string]string{
+			"protocol": "RFC 8291 / VAPID",
+			"swPath":   "/sw.js",
+		},
+		CreatedAt: now,
+	}
+	s.state.Channels = append(s.state.Channels, wp)
+	_ = s.saveStateLocked()
+	return wp
 }
 
 func (s *Server) handlePublicOverview(w http.ResponseWriter, r *http.Request) {
@@ -108,6 +151,7 @@ func (s *Server) handlePublicOverview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) buildUserPortalLocked(user StoredUser) map[string]any {
 	s.ensureVAPIDLocked()
+	s.ensureWebPushChannelLocked()
 	var group UserGroup
 	for _, g := range s.state.Groups {
 		if g.ID == user.GroupID {
@@ -488,9 +532,10 @@ func (s *Server) handleMeWebPush(w http.ResponseWriter, r *http.Request) {
 					Auth   string `json:"auth"`
 				} `json:"keys"`
 			} `json:"subscription"`
-			Endpoint    string `json:"endpoint"`
-			DeviceLabel string `json:"deviceLabel"`
-			UserAgent   string `json:"userAgent"`
+			Endpoint          string `json:"endpoint"`
+			DeviceLabel       string `json:"deviceLabel"`
+			UserAgent         string `json:"userAgent"`
+			AutoEnableChannel *bool  `json:"autoEnableChannel"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -567,6 +612,36 @@ func (s *Server) handleMeWebPush(w http.ResponseWriter, r *http.Request) {
 			}
 			s.state.WebPushSubscriptions = append(s.state.WebPushSubscriptions, saved)
 		}
+		if req.AutoEnableChannel == nil || *req.AutoEnableChannel {
+			wpCh := s.ensureWebPushChannelLocked()
+			if wpCh.Enabled {
+				hasSMTP := s.hasEnabledSMTPLocked()
+				for i := range s.state.Users {
+					if s.state.Users[i].ID == user.ID {
+						nextPrefs := make([]string, 0, len(s.state.Users[i].PreferredChannels)+1)
+						hasWP := false
+						for _, pref := range s.state.Users[i].PreferredChannels {
+							if pref == "smtp" && !hasSMTP {
+								continue
+							}
+							if pref == wpCh.ID || pref == "webpush" {
+								if !hasWP {
+									nextPrefs = append(nextPrefs, wpCh.ID)
+									hasWP = true
+								}
+								continue
+							}
+							nextPrefs = append(nextPrefs, pref)
+						}
+						if !hasWP {
+							nextPrefs = append(nextPrefs, wpCh.ID)
+						}
+						s.state.Users[i].PreferredChannels = nextPrefs
+						break
+					}
+				}
+			}
+		}
 		_ = s.saveStateLocked()
 		allSubs := s.listUserWebPushLocked(user.ID)
 		s.mu.Unlock()
@@ -609,26 +684,174 @@ func (s *Server) handleMeWebPush(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "subscriptions": allSubs})
 
 	case path == "/api/me/webpush/test" && r.Method == http.MethodPost:
-		s.mu.Lock()
-		subs := s.listUserWebPushLocked(user.ID)
-		s.mu.Unlock()
-		if len(subs) == 0 {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-				"ok":            false,
-				"error":         "No subscribed Web Push devices registered for your account",
-				"subscriptions": subs,
-			})
-			return
+		var req struct {
+			Title    string `json:"title"`
+			Content  string `json:"content"`
+			Priority string `json:"priority"`
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":            true,
-			"detail":        fmt.Sprintf("Web Push subscription verified (%d active device(s))", len(subs)),
+		_ = decodeJSON(r, &req)
+		title := strings.TrimSpace(req.Title)
+		if title == "" {
+			title = "Web Push Test Notification"
+		}
+		content := strings.TrimSpace(req.Content)
+		if content == "" {
+			content = title
+		}
+		priority := strings.TrimSpace(req.Priority)
+		if priority == "" {
+			priority = "high"
+		}
+		anyOK, reqID, logs, errMsg := s.executeDispatchForActor(r.Context(), user, "test", title, content, priority, "", []string{"webpush"})
+		s.mu.RLock()
+		subs := s.listUserWebPushLocked(user.ID)
+		s.mu.RUnlock()
+		status := http.StatusOK
+		if !anyOK {
+			status = http.StatusUnprocessableEntity
+		}
+		resp := map[string]any{
+			"ok":            anyOK,
+			"requestId":     reqID,
+			"logs":          logs,
 			"subscriptions": subs,
-		})
+		}
+		if errMsg != "" {
+			resp["error"] = errMsg
+		}
+		writeJSON(w, status, resp)
 
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+func (s *Server) dispatchWebPushToUser(ctx context.Context, userID, title, content, priority, reqID string) (int, []DeliveryAttempt) {
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	s.mu.Lock()
+	s.ensureVAPIDLocked()
+	vapidPub := s.cfg.VAPIDPublicKey
+	vapidPriv := s.cfg.VAPIDPrivateKey
+	vapidSubj := s.cfg.VAPIDSubject
+	userSubs := make([]StoredWebPushSubscription, 0)
+	for _, sub := range s.state.WebPushSubscriptions {
+		if sub.UserID == userID {
+			userSubs = append(userSubs, sub)
+		}
+	}
+	s.mu.Unlock()
+
+	if len(userSubs) == 0 {
+		return 0, []DeliveryAttempt{{
+			Attempt:   1,
+			Target:    "Web Push",
+			Status:    "failed",
+			LatencyMs: 0,
+			Detail:    "No subscribed Web Push devices registered for this account",
+			Timestamp: now,
+		}}
+	}
+
+	payloadBytes, err := channel.BuildWebPushPayload(title, content, priority, "/", reqID)
+	if err != nil {
+		return 0, []DeliveryAttempt{{
+			Attempt:   1,
+			Target:    "Web Push",
+			Status:    "failed",
+			LatencyMs: 0,
+			Detail:    "Failed to encode Web Push payload: " + err.Error(),
+			Timestamp: now,
+		}}
+	}
+
+	urgency := "normal"
+	switch strings.ToLower(strings.TrimSpace(priority)) {
+	case "critical", "high":
+		urgency = "high"
+	case "low":
+		urgency = "low"
+	}
+
+	type subOutcome struct {
+		id          string
+		ok          bool
+		shouldPrune bool
+		detail      string
+		ts          string
+	}
+	outcomes := make([]subOutcome, 0, len(userSubs))
+	attempts := make([]DeliveryAttempt, 0, len(userSubs))
+	deliveredCount := 0
+
+	for idx, sub := range userSubs {
+		res := channel.SendWebPush(ctx, channel.WebPushSubscription{
+			Endpoint: sub.Endpoint,
+			P256dh:   sub.P256dh,
+			Auth:     sub.Auth,
+		}, payloadBytes, channel.WebPushOptions{
+			VAPIDPublicKey:  vapidPub,
+			VAPIDPrivateKey: vapidPriv,
+			VAPIDSubject:    vapidSubj,
+			TTL:             3600,
+			Urgency:         urgency,
+		})
+		ts := time.Now().UTC().Format(time.RFC3339)
+		statusStr := "failed"
+		if res.OK {
+			statusStr = "success"
+			deliveredCount++
+		}
+		targetLabel := sub.DeviceLabel
+		if sub.GatewayHost != "" {
+			targetLabel = fmt.Sprintf("%s (%s)", sub.DeviceLabel, sub.GatewayHost)
+		}
+		attempts = append(attempts, DeliveryAttempt{
+			Attempt:   idx + 1,
+			Target:    targetLabel,
+			Status:    statusStr,
+			LatencyMs: res.LatencyMs,
+			Detail:    res.Detail,
+			Timestamp: ts,
+		})
+		outcomes = append(outcomes, subOutcome{
+			id:          sub.ID,
+			ok:          res.OK,
+			shouldPrune: res.ShouldPrune,
+			detail:      res.Detail,
+			ts:          ts,
+		})
+	}
+
+	outcomeByID := make(map[string]subOutcome, len(outcomes))
+	for _, o := range outcomes {
+		outcomeByID[o.id] = o
+	}
+
+	s.mu.Lock()
+	nextSubs := make([]StoredWebPushSubscription, 0, len(s.state.WebPushSubscriptions))
+	for _, sub := range s.state.WebPushSubscriptions {
+		o, hit := outcomeByID[sub.ID]
+		if !hit {
+			nextSubs = append(nextSubs, sub)
+			continue
+		}
+		if o.shouldPrune {
+			continue
+		}
+		if o.ok {
+			sub.LastSuccessAt = o.ts
+			sub.LastError = ""
+		} else {
+			sub.LastError = o.detail
+		}
+		nextSubs = append(nextSubs, sub)
+	}
+	s.state.WebPushSubscriptions = nextSubs
+	_ = s.saveStateLocked()
+	s.mu.Unlock()
+
+	return deliveredCount, attempts
 }
 
 func (s *Server) listUserWebPushLocked(userID string) []WebPushSubscriptionDTO {
