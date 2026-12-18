@@ -1,37 +1,53 @@
 services:
   notify:
-    image: ${DOCKERHUB_USERNAME:-local}/notify:latest
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: wimotek/notify:latest
+    # 可选：从 GHCR 拉取镜像（取消注释并注释上方 Docker Hub 镜像）
+    # image: ghcr.io/wimotek/notify:latest
+    # 可选：从本地源码构建镜像
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
     container_name: notify
     restart: unless-stopped
-    user: "10001:10001"
     ports:
-      - "8080:8080"
-      - "8443:8443"
+      - "8080:8080"   # HTTP 端口映射（宿主机端口:容器端口；自定义端口或关闭 HTTP 时请同步修改或注释）
+      - "8443:8443"   # HTTPS 端口映射（宿主机端口:容器端口；自定义端口或关闭 HTTPS 时请同步修改或注释）
     environment:
-      NOTIFY_DATA_DIR: /data
-      NOTIFY_CERTS_DIR: /certs
-      NOTIFY_HTTP_ADDR: ":8080"
-      NOTIFY_HTTPS_ADDR: ":8443"
+      # ---------- 运行权限（默认 1000:1000）----------
+      PUID: 1000                      # 运行进程的用户 UID（默认 1000，建议设为宿主机挂载目录所属用户 UID）
+      GUID: 1000                      # 运行进程的用户组 GID（默认 1000，同时兼容 PGID 变量名）
+      # TZ: Asia/Shanghai             # 可选：容器时区（默认 UTC）
+
+      # ---------- 端口自定义与开关 ----------
+      # 可自定义监听端口，也可设为 off / 0 / false 关闭对应协议（HTTP 与 HTTPS 至少保留一个开启）
+      NOTIFY_HTTP_PORT: "8080"        # HTTP 监听端口（默认 8080；设为 off 或 0 关闭 HTTP）
+      NOTIFY_HTTPS_PORT: "8443"       # HTTPS 监听端口（默认 8443；设为 off 或 0 关闭 HTTPS）
+      # NOTIFY_HTTP_ENABLED: "true"   # 可选：设为 false 显式关闭 HTTP 端口
+      # NOTIFY_HTTPS_ENABLED: "true"  # 可选：设为 false 显式关闭 HTTPS 端口
+      # NOTIFY_HTTP_ADDR: ":8080"     # 可选：自定义 HTTP 监听地址（优先级高于 NOTIFY_HTTP_PORT，如 127.0.0.1:8080 或 off）
+      # NOTIFY_HTTPS_ADDR: ":8443"    # 可选：自定义 HTTPS 监听地址（优先级高于 NOTIFY_HTTPS_PORT，如 127.0.0.1:8443 或 off）
+
+      # ---------- 数据与证书目录（可选，默认值如下）----------
+      # NOTIFY_DATA_DIR: /data        # 可选：数据与自动备份目录（默认 /data）
+      # NOTIFY_CERTS_DIR: /certs      # 可选：TLS 证书目录（默认 /certs）
+
+      # ---------- OIDC 配置（可选）----------
+      # NOTIFY_ISSUER_URL: "https://notify.example.com"  # 可选：对外访问的 OIDC Issuer 地址（默认 https://notify.local）
+
+      # ---------- 数据库配置（可选，默认内置 SQLite3 WAL）----------
+      # NOTIFY_DB_DRIVER: "sqlite3"   # 可选：数据库驱动，支持 sqlite3（默认）或 mysql
+      # NOTIFY_DB_DSN: "/data/notify.db"  # 可选：数据库连接串（MySQL 示例：user:pass@tcp(mysql:3306)/notify?parseTime=true）
+
+      # ---------- Redis 缓存配置（可选，不配置则自动使用内置 SQL Cache）----------
+      # NOTIFY_REDIS_ADDR: "redis:6379"   # 可选：Redis 地址
+      # NOTIFY_REDIS_PASSWORD: ""         # 可选：Redis 密码
     volumes:
-      - notify_data:/data
-      # Optional: mount host TLS certs read-only (fullchain.pem + privkey.pem).
-      # If omitted or empty, notify auto-generates a self-signed ECDSA P-256 certificate in memory.
+      - ./data:/data
+      # 可选：只读挂载宿主机 TLS 证书（支持 fullchain.pem + privkey.pem、fullchain + prikey 或 cert.pem + key.pem）
+      # 若未挂载或目录为空且 HTTPS 开启，notify 会在内存中自动生成 ECDSA P-256 自签名证书
       # - ./certs:/certs:ro
     security_opt:
       - no-new-privileges:true
     read_only: true
     tmpfs:
       - /tmp
-
-  # Optional Redis cache (if skipped, notify automatically uses SQL Cache)
-  redis:
-    image: redis:7-alpine
-    profiles: ["redis"]
-    restart: unless-stopped
-    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
-
-volumes:
-  notify_data:

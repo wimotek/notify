@@ -1,48 +1,52 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Build Frontend SPA
-FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
-WORKDIR /web
-COPY web/package*.json ./
-RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+# ==========================================
+# Stage 1: Build pure production Web UI
+# ==========================================
+FROM node:22-alpine AS web-builder
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci --no-audit; else npm install --no-audit; fi
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: Build Static Pure-Go Single Binary (with go:embed web/dist)
-FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS go-builder
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# ==========================================
+# Stage 2: Build static Go binary with go:embed
+# ==========================================
+FROM golang:1.24-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum* ./
-RUN go mod download || true
-COPY . .
+COPY main.go ./
+COPY internal/ ./internal/
+COPY --from=web-builder /src/web/dist ./web/dist
 COPY --from=web-builder /web/dist ./cmd/notify/web/dist
+RUN go mod tidy && go mod download
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/notify ./cmd/notify
 
-# Stage 3: Minimal Hardened Runtime (Non-Root User, /data RW, /certs RO)
+# Stage 3: Minimal Hardened Runtime (Pure-Go PUID/GUID drop default 1000:1000, /data RW, /certs RO)
 FROM alpine:3.21 AS runtime
 RUN apk add --no-cache ca-certificates tzdata \
-    && addgroup -g 10001 -S notify \
-    && adduser -u 10001 -S -G notify -h /home/notify notify \
+    && addgroup -g 1000 -S notify \
+    && adduser -u 1000 -S -G notify -h /home/notify notify \
     && mkdir -p /data/backups /certs \
-    && chown -R 10001:10001 /data \
+    && chown -R 1000:1000 /data \
     && chmod 0750 /data \
     && chmod 0555 /certs
 
 COPY --from=go-builder /out/notify /usr/local/bin/notify
 
-ENV NOTIFY_DATA_DIR=/data \
+ENV PUID=1000 \
+    PGID=1000 \
+    NOTIFY_DATA_DIR=/data \
     NOTIFY_CERTS_DIR=/certs \
-    NOTIFY_HTTP_ADDR=:8080 \
-    NOTIFY_HTTPS_ADDR=:8443
+    NOTIFY_HTTP_PORT=8080 \
+    NOTIFY_HTTPS_PORT=8443
 
 VOLUME ["/data"]
 EXPOSE 8080 8443
 
-USER 10001:10001
-
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
+  CMD ["/usr/local/bin/notify", "-healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/notify"]
