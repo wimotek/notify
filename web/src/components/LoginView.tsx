@@ -368,14 +368,6 @@ export function LoginView({
                 <ShieldCheck className="h-4 w-4" />
                 {ssoLoading ? t.common.loading : t.login.ssoButton}
               </button>
-              <button
-                type="button"
-                disabled={ssoLoading}
-                onClick={() => handleUnifiedSso(true)}
-                className="rounded-md border border-slate-200 bg-white px-3 py-2.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-              >
-                {t.login.ssoSwitchAccount}
-              </button>
             </div>
           </div>
         </section>

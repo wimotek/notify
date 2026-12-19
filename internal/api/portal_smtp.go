@@ -2,7 +2,10 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -22,6 +25,17 @@ func (s *Server) ensureUserCredentialsLocked(u *StoredUser) bool {
 		u.SendKeyHash = hash
 		u.SendKeyCreatedAt = now
 		changed = true
+	}
+	if u.WebhookTokenHash == "" {
+		_, prefix, masked, hash := generateWebhookToken()
+		u.WebhookTokenPrefix = prefix
+		u.WebhookTokenMasked = masked
+		u.WebhookTokenHash = hash
+		u.WebhookTokenCreatedAt = now
+		changed = true
+	}
+	if u.RoutingRules == nil {
+		u.RoutingRules = []NotificationRoutingRule{}
 	}
 	if u.SMTPUsername == "" {
 		u.SMTPUsername = u.Username
@@ -171,8 +185,14 @@ func (s *Server) buildUserPortalLocked(user StoredUser) map[string]any {
 		allowedSet[chType] = true
 	}
 	allowedChannels := make([]ChannelDTO, 0, len(s.state.Channels))
+	configuredChannelsCount := 0
 	for _, ch := range s.state.Channels {
-		if ch.Enabled && (len(allowedSet) == 0 || allowedSet[ch.Type]) {
+		permitted := len(allowedSet) == 0 || allowedSet[ch.Type] || ch.Type == "webpush"
+		if !permitted {
+			continue
+		}
+		configuredChannelsCount++
+		if ch.Enabled {
 			allowedChannels = append(allowedChannels, toChannelDTO(ch))
 		}
 	}
@@ -194,14 +214,49 @@ func (s *Server) buildUserPortalLocked(user StoredUser) map[string]any {
 		}
 	}
 
+	cutoff24h := time.Now().UTC().Add(-24 * time.Hour)
+	sentToday := 0
+	sentTotal := 0
+	deliveredTotal := 0
 	recentLogs := make([]DeliveryLog, 0)
 	for _, l := range s.state.Logs {
 		if l.UserID == user.ID {
-			recentLogs = append(recentLogs, l)
-			if len(recentLogs) >= 12 {
-				break
+			sentTotal++
+			if l.Status == "delivered" {
+				deliveredTotal++
+			}
+			if ts, err := time.Parse(time.RFC3339, l.CreatedAt); err == nil && ts.After(cutoff24h) {
+				sentToday++
+			}
+			if len(recentLogs) < 12 {
+				recentLogs = append(recentLogs, l)
 			}
 		}
+	}
+	successRate := 100.0
+	if sentTotal > 0 {
+		successRate = math.Round(float64(deliveredTotal)*1000/float64(sentTotal)) / 10
+	}
+
+	rules := user.RoutingRules
+	if rules == nil {
+		rules = []NotificationRoutingRule{}
+	}
+	activeRules := 0
+	for _, r := range rules {
+		if r.Enabled {
+			activeRules++
+		}
+	}
+	personalStats := PersonalPortalStats{
+		SentToday:               sentToday,
+		SentTotal:               sentTotal,
+		SuccessRate:             successRate,
+		ConfiguredChannelsCount: configuredChannelsCount,
+		EnabledChannelsCount:    len(allowedChannels),
+		WebPushDeviceCount:      len(subs),
+		ActiveRoutingRulesCount: activeRules,
+		TotalRoutingRulesCount:  len(rules),
 	}
 
 	recentQueue := make([]SMTPQueueItem, 0)
@@ -228,6 +283,15 @@ func (s *Server) buildUserPortalLocked(user StoredUser) map[string]any {
 		"user":            s.userDTOLocked(user),
 		"group":           group,
 		"allowedChannels": allowedChannels,
+		"personalStats":   personalStats,
+		"routingRules":    rules,
+		"webhookInbound": map[string]any{
+			"tokenMasked":      user.WebhookTokenMasked,
+			"tokenPrefix":      user.WebhookTokenPrefix,
+			"tokenCreatedAt":   user.WebhookTokenCreatedAt,
+			"tokenExpiresAt":   user.WebhookTokenExpiresAt,
+			"secretConfigured": strings.TrimSpace(user.WebhookSecret) != "",
+		},
 		"smtpInbound": map[string]any{
 			"enabled":            inbound.Enabled,
 			"host":               smtpHost,
@@ -316,6 +380,306 @@ func (s *Server) handleMePreferences(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, "User not found")
 }
 
+func (s *Server) handleMeRoutingRules(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
+	if r.Method != http.MethodPut {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, ok := s.authenticateRequest(r, false)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	var req struct {
+		RoutingRules []NotificationRoutingRule `json:"routingRules"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	sanitized := sanitizeRoutingRules(req.RoutingRules)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Users {
+		if s.state.Users[i].ID == user.ID {
+			s.state.Users[i].RoutingRules = sanitized
+			_ = s.saveStateLocked()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"routingRules": sanitized,
+				"user":         s.userDTOLocked(s.state.Users[i]),
+				"portal":       s.buildUserPortalLocked(s.state.Users[i]),
+			})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "User not found")
+}
+
+func (s *Server) handleMeSendKeyTest(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, ok := s.authenticateRequest(r, false)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	var req struct {
+		Title          string   `json:"title"`
+		Content        string   `json:"content"`
+		Priority       string   `json:"priority"`
+		Recipient      string   `json:"recipient"`
+		Channels       []string `json:"channels"`
+		SourceTag      string   `json:"sourceTag"`
+		SimulateSource string   `json:"simulateSource"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		writeError(w, http.StatusBadRequest, "Title is required")
+		return
+	}
+	content := strings.TrimSpace(req.Content)
+	if content == "" {
+		content = title
+	}
+	priority := strings.TrimSpace(req.Priority)
+	if priority == "" {
+		priority = "normal"
+	}
+	ruleSource := strings.TrimSpace(req.SimulateSource)
+	if ruleSource == "" {
+		ruleSource = "sendkey"
+	}
+	s.dispatchForActorEx(w, r, user, "test", ruleSource, title, content, priority, strings.TrimSpace(req.Recipient), strings.TrimSpace(req.SourceTag), req.Channels)
+}
+
+func (s *Server) handleMeRotateWebhook(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, ok := s.authenticateRequest(r, false)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	var req struct {
+		ExpiresInDays *int `json:"expiresInDays"`
+	}
+	_ = decodeJSON(r, &req)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Users {
+		if s.state.Users[i].ID == user.ID {
+			raw, prefix, masked, hash := generateWebhookToken()
+			now := time.Now().UTC().Format(time.RFC3339)
+			s.state.Users[i].WebhookTokenPrefix = prefix
+			s.state.Users[i].WebhookTokenMasked = masked
+			s.state.Users[i].WebhookTokenHash = hash
+			s.state.Users[i].WebhookTokenCreatedAt = now
+			s.state.Users[i].WebhookTokenExpiresAt = computeExpiryPointer(req.ExpiresInDays)
+			_ = s.saveStateLocked()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"webhookToken": raw,
+				"expiresAt":    s.state.Users[i].WebhookTokenExpiresAt,
+				"user":         s.userDTOLocked(s.state.Users[i]),
+				"portal":       s.buildUserPortalLocked(s.state.Users[i]),
+			})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "User not found")
+}
+
+func (s *Server) handleMeWebhookSecret(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
+	if r.Method != http.MethodPut {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, ok := s.authenticateRequest(r, false)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	var req struct {
+		Secret string `json:"secret"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	secret := strings.TrimSpace(req.Secret)
+	if secret != "" && len(secret) < 8 {
+		writeError(w, http.StatusBadRequest, "Webhook signing secret must be at least 8 characters (or empty to disable)")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Users {
+		if s.state.Users[i].ID == user.ID {
+			s.state.Users[i].WebhookSecret = secret
+			_ = s.saveStateLocked()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"secretConfigured": secret != "",
+				"user":             s.userDTOLocked(s.state.Users[i]),
+				"portal":           s.buildUserPortalLocked(s.state.Users[i]),
+			})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "User not found")
+}
+
+func (s *Server) handleMeWebhookTest(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, ok := s.authenticateRequest(r, false)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	var bodyMap map[string]any
+	if err := decodeJSON(r, &bodyMap); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	payloadMap := bodyMap
+	if inner, ok := bodyMap["payload"].(map[string]any); ok {
+		payloadMap = inner
+	}
+	title, content, priority, sourceTag, detectedFormat := normalizeWebhookPayload(payloadMap)
+	anyOK, reqID, logs, errMsg := s.executeDispatchForActorEx(r.Context(), user, "test", "webhook", title, content, priority, "", sourceTag, nil)
+	status := http.StatusOK
+	if !anyOK {
+		status = http.StatusUnprocessableEntity
+	}
+	resp := map[string]any{
+		"ok":             anyOK,
+		"requestId":      reqID,
+		"detectedFormat": detectedFormat,
+		"normalized": map[string]any{
+			"title":     title,
+			"content":   content,
+			"priority":  priority,
+			"sourceTag": sourceTag,
+		},
+		"logs": logs,
+	}
+	if errMsg != "" {
+		resp["error"] = errMsg
+	}
+	writeJSON(w, status, resp)
+}
+
+func (s *Server) handleWebhookDispatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	token := strings.Trim(strings.TrimPrefix(r.URL.Path, "/webhook/"), "/")
+	if token == "" {
+		writeError(w, http.StatusUnauthorized, "Invalid or missing Webhook token")
+		return
+	}
+	h := hashToken(token)
+	s.mu.RLock()
+	var actor *StoredUser
+	for i := range s.state.Users {
+		u := s.state.Users[i]
+		if u.WebhookTokenHash == h && u.Status == "active" {
+			if u.WebhookTokenExpiresAt != nil {
+				if exp, err := time.Parse(time.RFC3339, *u.WebhookTokenExpiresAt); err == nil && time.Now().After(exp) {
+					break
+				}
+			}
+			cp := u
+			actor = &cp
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if actor == nil {
+		writeError(w, http.StatusUnauthorized, "Invalid, revoked, or expired Webhook token")
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Failed to read request body")
+		return
+	}
+	if strings.TrimSpace(actor.WebhookSecret) != "" {
+		headerSecret := r.Header.Get("X-Webhook-Secret")
+		if headerSecret == "" {
+			headerSecret = r.URL.Query().Get("secret")
+		}
+		sigHeader := r.Header.Get("X-Notify-Signature-256")
+		if sigHeader == "" {
+			sigHeader = r.Header.Get("X-Hub-Signature-256")
+		}
+		if !verifyWebhookSecret(actor.WebhookSecret, headerSecret, sigHeader, rawBody) {
+			writeError(w, http.StatusUnauthorized, "Invalid webhook secret or HMAC-SHA256 signature")
+			return
+		}
+	}
+
+	var payloadMap map[string]any
+	if len(strings.TrimSpace(string(rawBody))) > 0 {
+		if jErr := json.Unmarshal(rawBody, &payloadMap); jErr != nil {
+			payloadMap = map[string]any{
+				"title":   "Webhook Notification",
+				"content": strings.TrimSpace(string(rawBody)),
+			}
+		}
+	}
+
+	title, content, priority, sourceTag, detectedFormat := normalizeWebhookPayload(payloadMap)
+	if qSource := strings.TrimSpace(r.URL.Query().Get("source")); qSource != "" {
+		sourceTag = qSource
+	}
+	recipient := strings.TrimSpace(r.URL.Query().Get("recipient"))
+	if recipient == "" {
+		recipient = strFromMap(payloadMap, "recipient", "to")
+	}
+	var channels []string
+	if chStr := strings.TrimSpace(r.URL.Query().Get("channels")); chStr != "" {
+		for _, part := range strings.FieldsFunc(chStr, func(r rune) bool { return r == ',' || r == '|' }) {
+			if p := strings.TrimSpace(part); p != "" {
+				channels = append(channels, p)
+			}
+		}
+	}
+
+	anyOK, reqID, logs, errMsg := s.executeDispatchForActorEx(r.Context(), *actor, "webhook", "webhook", title, content, priority, recipient, sourceTag, channels)
+	status := http.StatusOK
+	if !anyOK {
+		status = http.StatusUnprocessableEntity
+	}
+	resp := map[string]any{
+		"ok":             anyOK,
+		"requestId":      reqID,
+		"detectedFormat": detectedFormat,
+		"logs":           logs,
+	}
+	if errMsg != "" {
+		resp["error"] = errMsg
+	}
+	writeJSON(w, status, resp)
+}
+
 func computeExpiryPointer(days *int) *string {
 	if days == nil || *days <= 0 {
 		return nil
@@ -353,8 +717,9 @@ func (s *Server) handleMeRotateSendKey(w http.ResponseWriter, r *http.Request) {
 			s.state.Users[i].SendKeyExpiresAt = computeExpiryPointer(req.ExpiresInDays)
 			_ = s.saveStateLocked()
 			writeJSON(w, http.StatusOK, map[string]any{
-				"sendKey": raw,
-				"user":    s.userDTOLocked(s.state.Users[i]),
+				"sendKey":   raw,
+				"expiresAt": s.state.Users[i].SendKeyExpiresAt,
+				"user":      s.userDTOLocked(s.state.Users[i]),
 			})
 			return
 		}
@@ -391,8 +756,9 @@ func (s *Server) handleMeRotateAPIKey(w http.ResponseWriter, r *http.Request) {
 			s.state.Users[i].APIKeyExpiresAt = computeExpiryPointer(req.ExpiresInDays)
 			_ = s.saveStateLocked()
 			writeJSON(w, http.StatusOK, map[string]any{
-				"apiKey": raw,
-				"user":   s.userDTOLocked(s.state.Users[i]),
+				"apiKey":    raw,
+				"expiresAt": s.state.Users[i].APIKeyExpiresAt,
+				"user":      s.userDTOLocked(s.state.Users[i]),
 			})
 			return
 		}
@@ -431,6 +797,7 @@ func (s *Server) handleMeSMTPCredentials(w http.ResponseWriter, r *http.Request)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"smtpUsername": s.state.Users[i].SMTPUsername,
 					"smtpPassword": raw,
+					"expiresAt":    s.state.Users[i].SMTPPasswordExpiresAt,
 					"user":         s.userDTOLocked(s.state.Users[i]),
 				})
 				return
@@ -726,7 +1093,7 @@ func (s *Server) handleMeWebPush(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) dispatchWebPushToUser(ctx context.Context, userID, title, content, priority, reqID string) (int, []DeliveryAttempt) {
+func (s *Server) dispatchWebPushToUser(ctx context.Context, userID, title, content, priority, reqID, source string) (int, []DeliveryAttempt) {
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	s.mu.Lock()
@@ -753,7 +1120,7 @@ func (s *Server) dispatchWebPushToUser(ctx context.Context, userID, title, conte
 		}}
 	}
 
-	payloadBytes, err := channel.BuildWebPushPayload(title, content, priority, "/", reqID)
+	payloadBytes, err := channel.BuildWebPushPayload(title, content, priority, "/", reqID, source)
 	if err != nil {
 		return 0, []DeliveryAttempt{{
 			Attempt:   1,
@@ -924,7 +1291,7 @@ func (s *Server) handleSendKeyDispatch(w http.ResponseWriter, r *http.Request) {
 		return ""
 	}
 	title := getStr("title", "text")
-	content := getStr("content", "desp")
+	content := getStr("content", "desp", "body", "message", "msg", "description")
 	if title == "" {
 		writeError(w, http.StatusBadRequest, "Missing required parameter: title (or text)")
 		return
@@ -937,6 +1304,7 @@ func (s *Server) handleSendKeyDispatch(w http.ResponseWriter, r *http.Request) {
 		priority = "normal"
 	}
 	recipient := getStr("recipient")
+	sourceTag := getStr("sourceTag", "source", "tag")
 	var channels []string
 	if rawCh, ok := bodyMap["channels"].([]any); ok {
 		for _, item := range rawCh {
@@ -951,7 +1319,7 @@ func (s *Server) handleSendKeyDispatch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.dispatchForActor(w, r, *actor, "sendkey", title, content, priority, recipient, channels)
+	s.dispatchForActorEx(w, r, *actor, "sendkey", "sendkey", title, content, priority, recipient, sourceTag, channels)
 }
 
 func (s *Server) handleSMTPInboundConfig(w http.ResponseWriter, r *http.Request) {
@@ -1070,44 +1438,259 @@ func (s *Server) handleSMTPAlerts(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 }
 
+func (s *Server) buildSMTPPoolLocked() *smtppool.Pool {
+	poolRelays := make([]*smtppool.Relay, 0, len(s.state.Relays))
+	for _, rel := range s.state.Relays {
+		poolRelays = append(poolRelays, &smtppool.Relay{
+			ID:                  rel.ID,
+			Name:                rel.Name,
+			Provider:            rel.Provider,
+			Host:                rel.Host,
+			Port:                rel.Port,
+			Username:            rel.Username,
+			Password:            rel.Password,
+			FromAddress:         rel.FromAddress,
+			FromName:            rel.FromName,
+			TLSMode:             rel.TLSMode,
+			Priority:            rel.Priority,
+			Weight:              rel.Weight,
+			DailyLimit:          rel.DailyLimit,
+			MonthlyLimit:        rel.MonthlyLimit,
+			UsedToday:           rel.UsedToday,
+			UsedThisMonth:       rel.UsedThisMonth,
+			DailyResetHourUTC:   rel.DailyResetHourUTC,
+			DailyResetMinuteUTC: rel.DailyResetMinuteUTC,
+			MonthlyResetDay:     rel.MonthlyResetDay,
+			MaxRetries:          rel.MaxRetries,
+			RetryBackoffMs:      rel.RetryBackoffMs,
+			Enabled:             rel.Enabled,
+		})
+	}
+	return smtppool.NewPool(smtppool.Strategy(s.cfg.SMTPStrategy), poolRelays)
+}
+
 func (s *Server) handleSMTPQueue(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	user, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
-	if r.URL.Path == "/api/smtp/queue/drain" {
+	if !isAdminUser(user) {
+		writeError(w, http.StatusForbidden, "Administrator privileges required")
+		return
+	}
+
+	switch r.URL.Path {
+	case "/api/smtp/queue/batch-pause":
+		var req struct {
+			IDs []string `json:"ids"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+			return
+		}
+		idSet := make(map[string]bool, len(req.IDs))
+		for _, id := range req.IDs {
+			idSet[id] = true
+		}
 		s.mu.Lock()
-		processed := 0
+		updated := 0
 		for i := range s.state.SMTPQueue {
-			if s.state.SMTPQueue[i].Status == "queued" || s.state.SMTPQueue[i].Status == "retrying" {
-				s.state.SMTPQueue[i].Status = "delivered"
-				s.state.SMTPQueue[i].ProcessedAt = time.Now().UTC().Format(time.RFC3339)
-				processed++
+			if idSet[s.state.SMTPQueue[i].ID] && (s.state.SMTPQueue[i].Status == "queued" || s.state.SMTPQueue[i].Status == "retrying") {
+				s.state.SMTPQueue[i].Status = "paused"
+				updated++
 			}
 		}
 		_ = s.saveStateLocked()
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": processed})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": updated})
+		return
+
+	case "/api/smtp/queue/batch-resume":
+		var req struct {
+			IDs []string `json:"ids"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+			return
+		}
+		idSet := make(map[string]bool, len(req.IDs))
+		for _, id := range req.IDs {
+			idSet[id] = true
+		}
+		s.mu.Lock()
+		updated := 0
+		for i := range s.state.SMTPQueue {
+			if idSet[s.state.SMTPQueue[i].ID] && s.state.SMTPQueue[i].Status == "paused" {
+				s.state.SMTPQueue[i].Status = "queued"
+				updated++
+			}
+		}
+		_ = s.saveStateLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": updated})
+		return
+
+	case "/api/smtp/queue/batch-delete":
+		var req struct {
+			IDs []string `json:"ids"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+			return
+		}
+		idSet := make(map[string]bool, len(req.IDs))
+		for _, id := range req.IDs {
+			idSet[id] = true
+		}
+		s.mu.Lock()
+		next := make([]SMTPQueueItem, 0, len(s.state.SMTPQueue))
+		deleted := 0
+		for _, q := range s.state.SMTPQueue {
+			if idSet[q.ID] {
+				deleted++
+				continue
+			}
+			next = append(next, q)
+		}
+		s.state.SMTPQueue = next
+		_ = s.saveStateLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
+		return
+
+	case "/api/smtp/queue/drain":
+		s.mu.RLock()
+		pool := s.buildSMTPPoolLocked()
+		pendingIDs := make([]string, 0)
+		pendingItems := make([]SMTPQueueItem, 0)
+		for _, q := range s.state.SMTPQueue {
+			if q.Status == "queued" || q.Status == "retrying" {
+				pendingIDs = append(pendingIDs, q.ID)
+				pendingItems = append(pendingItems, q)
+			}
+		}
+		s.mu.RUnlock()
+
+		type drainResult struct {
+			id        string
+			ok        bool
+			relayUsed string
+			errMsg    string
+			ts        string
+		}
+		results := make(map[string]drainResult, len(pendingIDs))
+		processed, delivered, failed := 0, 0, 0
+		for _, q := range pendingItems {
+			processed++
+			relayUsed, _, err := pool.Send(r.Context(), q.To, q.Subject, q.Body)
+			ts := time.Now().UTC().Format(time.RFC3339)
+			if err == nil {
+				delivered++
+				results[q.ID] = drainResult{id: q.ID, ok: true, relayUsed: relayUsed, ts: ts}
+			} else {
+				failed++
+				results[q.ID] = drainResult{id: q.ID, ok: false, errMsg: err.Error(), ts: ts}
+			}
+		}
+
+		s.mu.Lock()
+		for i := range s.state.SMTPQueue {
+			res, hit := results[s.state.SMTPQueue[i].ID]
+			if !hit {
+				continue
+			}
+			s.state.SMTPQueue[i].ProcessedAt = res.ts
+			if res.ok {
+				s.state.SMTPQueue[i].Status = "delivered"
+				s.state.SMTPQueue[i].RelayUsed = res.relayUsed
+				s.state.SMTPQueue[i].Error = ""
+				for ri := range s.state.Relays {
+					if s.state.Relays[ri].Name == res.relayUsed {
+						s.state.Relays[ri].UsedToday++
+						s.state.Relays[ri].UsedThisMonth++
+						s.state.Relays[ri].LastUsedAt = res.ts
+						break
+					}
+				}
+			} else {
+				s.state.SMTPQueue[i].RetryCount++
+				s.state.SMTPQueue[i].Error = res.errMsg
+				if s.state.SMTPQueue[i].MaxRetries > 0 && s.state.SMTPQueue[i].RetryCount >= s.state.SMTPQueue[i].MaxRetries {
+					s.state.SMTPQueue[i].Status = "dead_letter"
+				} else {
+					s.state.SMTPQueue[i].Status = "retrying"
+				}
+			}
+		}
+		_ = s.saveStateLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"processed": processed,
+			"delivered": delivered,
+			"failed":    failed,
+		})
 		return
 	}
+
 	if strings.HasSuffix(r.URL.Path, "/retry") {
 		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/smtp/queue/"), "/retry")
+		s.mu.RLock()
+		pool := s.buildSMTPPoolLocked()
+		var target *SMTPQueueItem
+		for i := range s.state.SMTPQueue {
+			if s.state.SMTPQueue[i].ID == id {
+				cp := s.state.SMTPQueue[i]
+				target = &cp
+				break
+			}
+		}
+		s.mu.RUnlock()
+		if target == nil {
+			writeError(w, http.StatusNotFound, "Queue item not found")
+			return
+		}
+		relayUsed, _, err := pool.Send(r.Context(), target.To, target.Subject, target.Body)
+		now := time.Now().UTC().Format(time.RFC3339)
+
 		s.mu.Lock()
-		defer s.mu.Unlock()
+		var updatedItem SMTPQueueItem
 		for i := range s.state.SMTPQueue {
 			if s.state.SMTPQueue[i].ID == id {
 				s.state.SMTPQueue[i].RetryCount++
-				s.state.SMTPQueue[i].Status = "queued"
-				_ = s.saveStateLocked()
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": s.state.SMTPQueue[i]})
-				return
+				s.state.SMTPQueue[i].ProcessedAt = now
+				if err == nil {
+					s.state.SMTPQueue[i].Status = "delivered"
+					s.state.SMTPQueue[i].RelayUsed = relayUsed
+					s.state.SMTPQueue[i].Error = ""
+					for ri := range s.state.Relays {
+						if s.state.Relays[ri].Name == relayUsed {
+							s.state.Relays[ri].UsedToday++
+							s.state.Relays[ri].UsedThisMonth++
+							s.state.Relays[ri].LastUsedAt = now
+							break
+						}
+					}
+				} else {
+					s.state.SMTPQueue[i].Status = "retrying"
+					s.state.SMTPQueue[i].Error = err.Error()
+				}
+				updatedItem = s.state.SMTPQueue[i]
+				break
 			}
 		}
-		writeError(w, http.StatusNotFound, "Queue item not found")
+		_ = s.saveStateLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        err == nil,
+			"item":      updatedItem,
+			"queueItem": updatedItem,
+		})
 		return
 	}
 	writeError(w, http.StatusNotFound, "Queue action not found")
@@ -1207,6 +1790,7 @@ func (s *Server) handleSMTPInboundSubmit(w http.ResponseWriter, r *http.Request)
 				Username:            rel.Username,
 				Password:            rel.Password,
 				FromAddress:         rel.FromAddress,
+				FromName:            rel.FromName,
 				TLSMode:             rel.TLSMode,
 				Priority:            rel.Priority,
 				Weight:              rel.Weight,

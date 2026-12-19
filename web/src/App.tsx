@@ -132,6 +132,26 @@ export default function App() {
     setToasts((prev) => dismissToastById(prev, id));
   }, []);
 
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data as { type?: string; payload?: { title?: string; body?: string; priority?: string } } | undefined;
+      if (msg?.type === 'NOTIFY_PUSH_RECEIVED' && msg.payload) {
+        const toastType: ToastType =
+          msg.payload.priority === 'critical'
+            ? 'error'
+            : msg.payload.priority === 'high'
+              ? 'warning'
+              : 'info';
+        notify(toastType, msg.payload.title || 'notify 通知提醒', msg.payload.body || '');
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+    };
+  }, [notify]);
+
   const refreshWorkspace = useCallback(async (roleOverride?: UserAccount['role']) => {
     let effectiveRole = roleOverride;
     try {
@@ -530,6 +550,7 @@ export default function App() {
               groups={groups}
               users={users}
               channels={channels}
+              currentUserId={currentUser.id}
               onRefresh={refreshWorkspace}
               onNotify={notify}
             />
@@ -537,6 +558,7 @@ export default function App() {
           {activeTab === 'playground' && (
             <PlaygroundView
               locale={locale}
+              portal={portal}
               onRefresh={refreshWorkspace}
               onNotify={notify}
             />

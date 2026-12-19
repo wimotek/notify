@@ -48,7 +48,11 @@ export async function registerNotifyServiceWorker(): Promise<ServiceWorkerRegist
   if (!('serviceWorker' in navigator)) {
     throw new Error('Service Worker is not supported in this browser');
   }
-  await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  const registration = await navigator.serviceWorker.register('/sw.js', {
+    scope: '/',
+    updateViaCache: 'none',
+  });
+  await registration.update().catch(() => undefined);
   return navigator.serviceWorker.ready;
 }
 

@@ -180,70 +180,108 @@ type OAuthIdentity struct {
 	LinkedAt    string `json:"linkedAt"`
 }
 
+type NotificationRoutingRule struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Enabled          bool     `json:"enabled"`
+	MatchSources     []string `json:"matchSources"`
+	Keywords         []string `json:"keywords"`
+	SourceTag        string   `json:"sourceTag,omitempty"`
+	Priorities       []string `json:"priorities"`
+	TargetChannelIDs []string `json:"targetChannelIds"`
+	StopOnMatch      bool     `json:"stopOnMatch"`
+}
+
+type PersonalPortalStats struct {
+	SentToday               int     `json:"sentToday"`
+	SentTotal               int     `json:"sentTotal"`
+	SuccessRate             float64 `json:"successRate"`
+	ConfiguredChannelsCount int     `json:"configuredChannelsCount"`
+	EnabledChannelsCount    int     `json:"enabledChannelsCount"`
+	WebPushDeviceCount      int     `json:"webPushDeviceCount"`
+	ActiveRoutingRulesCount int     `json:"activeRoutingRulesCount"`
+	TotalRoutingRulesCount  int     `json:"totalRoutingRulesCount"`
+}
+
 type StoredUser struct {
-	ID                     string            `json:"id"`
-	Username               string            `json:"username"`
-	Email                  string            `json:"email"`
-	DisplayName            string            `json:"displayName"`
-	PasswordHash           string            `json:"passwordHash"`
-	Role                   string            `json:"role"`
-	GroupID                string            `json:"groupId"`
-	PreferredChannels      []string          `json:"preferredChannels"`
-	PersonalChannelTargets map[string]string `json:"personalChannelTargets,omitempty"`
-	APIKeyPrefix           string            `json:"apiKeyPrefix"`
-	APIKeyMasked           string            `json:"apiKeyMasked"`
-	APIKeyHash             string            `json:"apiKeyHash"`
-	APIKeyCreatedAt        string            `json:"apiKeyCreatedAt,omitempty"`
-	APIKeyExpiresAt        *string           `json:"apiKeyExpiresAt,omitempty"`
-	SendKeyPrefix          string            `json:"sendKeyPrefix,omitempty"`
-	SendKeyMasked          string            `json:"sendKeyMasked,omitempty"`
-	SendKeyHash            string            `json:"sendKeyHash,omitempty"`
-	SendKeyCreatedAt       string            `json:"sendKeyCreatedAt,omitempty"`
-	SendKeyExpiresAt       *string           `json:"sendKeyExpiresAt,omitempty"`
-	SMTPUsername           string            `json:"smtpUsername,omitempty"`
-	SMTPPasswordPrefix     string            `json:"smtpPasswordPrefix,omitempty"`
-	SMTPPasswordMasked     string            `json:"smtpPasswordMasked,omitempty"`
-	SMTPPasswordHash       string            `json:"smtpPasswordHash,omitempty"`
-	SMTPPasswordCreatedAt  string            `json:"smtpPasswordCreatedAt,omitempty"`
-	SMTPPasswordExpiresAt  *string           `json:"smtpPasswordExpiresAt,omitempty"`
-	Status                 string            `json:"status"`
-	OIDCProvider           string            `json:"oidcProvider,omitempty"`
-	HasLocalPassword       bool              `json:"hasLocalPassword"`
-	OAuthIdentities        []OAuthIdentity   `json:"oauthIdentities"`
-	LastLoginAt            string            `json:"lastLoginAt,omitempty"`
-	CreatedAt              string            `json:"createdAt"`
+	ID                     string                    `json:"id"`
+	Username               string                    `json:"username"`
+	Email                  string                    `json:"email"`
+	DisplayName            string                    `json:"displayName"`
+	PasswordHash           string                    `json:"passwordHash"`
+	Role                   string                    `json:"role"`
+	GroupID                string                    `json:"groupId"`
+	PreferredChannels      []string                  `json:"preferredChannels"`
+	RoutingRules           []NotificationRoutingRule `json:"routingRules,omitempty"`
+	PersonalChannelTargets map[string]string         `json:"personalChannelTargets,omitempty"`
+	APIKeyPrefix           string                    `json:"apiKeyPrefix"`
+	APIKeyMasked           string                    `json:"apiKeyMasked"`
+	APIKeyHash             string                    `json:"apiKeyHash"`
+	APIKeyCreatedAt        string                    `json:"apiKeyCreatedAt,omitempty"`
+	APIKeyExpiresAt        *string                   `json:"apiKeyExpiresAt,omitempty"`
+	SendKeyPrefix          string                    `json:"sendKeyPrefix,omitempty"`
+	SendKeyMasked          string                    `json:"sendKeyMasked,omitempty"`
+	SendKeyHash            string                    `json:"sendKeyHash,omitempty"`
+	SendKeyCreatedAt       string                    `json:"sendKeyCreatedAt,omitempty"`
+	SendKeyExpiresAt       *string                   `json:"sendKeyExpiresAt,omitempty"`
+	WebhookTokenPrefix     string                    `json:"webhookTokenPrefix,omitempty"`
+	WebhookTokenMasked     string                    `json:"webhookTokenMasked,omitempty"`
+	WebhookTokenHash       string                    `json:"webhookTokenHash,omitempty"`
+	WebhookTokenCreatedAt  string                    `json:"webhookTokenCreatedAt,omitempty"`
+	WebhookTokenExpiresAt  *string                   `json:"webhookTokenExpiresAt,omitempty"`
+	WebhookSecret          string                    `json:"webhookSecret,omitempty"`
+	SMTPUsername           string                    `json:"smtpUsername,omitempty"`
+	SMTPPasswordPrefix     string                    `json:"smtpPasswordPrefix,omitempty"`
+	SMTPPasswordMasked     string                    `json:"smtpPasswordMasked,omitempty"`
+	SMTPPasswordHash       string                    `json:"smtpPasswordHash,omitempty"`
+	SMTPPasswordCreatedAt  string                    `json:"smtpPasswordCreatedAt,omitempty"`
+	SMTPPasswordExpiresAt  *string                   `json:"smtpPasswordExpiresAt,omitempty"`
+	Status                 string                    `json:"status"`
+	DeleteProtected        bool                      `json:"deleteProtected,omitempty"`
+	OIDCProvider           string                    `json:"oidcProvider,omitempty"`
+	HasLocalPassword       bool                      `json:"hasLocalPassword"`
+	OAuthIdentities        []OAuthIdentity           `json:"oauthIdentities"`
+	LastLoginAt            string                    `json:"lastLoginAt,omitempty"`
+	CreatedAt              string                    `json:"createdAt"`
 }
 
 type UserAccountDTO struct {
-	ID                     string            `json:"id"`
-	Username               string            `json:"username"`
-	Email                  string            `json:"email"`
-	DisplayName            string            `json:"displayName"`
-	Role                   string            `json:"role"`
-	GroupID                string            `json:"groupId"`
-	GroupName              string            `json:"groupName,omitempty"`
-	PreferredChannels      []string          `json:"preferredChannels"`
-	PersonalChannelTargets map[string]string `json:"personalChannelTargets,omitempty"`
-	APIKeyPrefix           string            `json:"apiKeyPrefix"`
-	APIKeyMasked           string            `json:"apiKeyMasked"`
-	APIKeyCreatedAt        string            `json:"apiKeyCreatedAt,omitempty"`
-	APIKeyExpiresAt        *string           `json:"apiKeyExpiresAt,omitempty"`
-	SendKeyPrefix          string            `json:"sendKeyPrefix,omitempty"`
-	SendKeyMasked          string            `json:"sendKeyMasked,omitempty"`
-	SendKeyCreatedAt       string            `json:"sendKeyCreatedAt,omitempty"`
-	SendKeyExpiresAt       *string           `json:"sendKeyExpiresAt,omitempty"`
-	SMTPUsername           string            `json:"smtpUsername,omitempty"`
-	SMTPPasswordPrefix     string            `json:"smtpPasswordPrefix,omitempty"`
-	SMTPPasswordMasked     string            `json:"smtpPasswordMasked,omitempty"`
-	SMTPPasswordConfigured bool              `json:"smtpPasswordConfigured"`
-	SMTPPasswordCreatedAt  string            `json:"smtpPasswordCreatedAt,omitempty"`
-	SMTPPasswordExpiresAt  *string           `json:"smtpPasswordExpiresAt,omitempty"`
-	Status                 string            `json:"status"`
-	OIDCProvider           string            `json:"oidcProvider,omitempty"`
-	HasLocalPassword       bool              `json:"hasLocalPassword"`
-	OAuthIdentities        []OAuthIdentity   `json:"oauthIdentities"`
-	LastLoginAt            string            `json:"lastLoginAt,omitempty"`
-	CreatedAt              string            `json:"createdAt"`
+	ID                      string                    `json:"id"`
+	Username                string                    `json:"username"`
+	Email                   string                    `json:"email"`
+	DisplayName             string                    `json:"displayName"`
+	Role                    string                    `json:"role"`
+	GroupID                 string                    `json:"groupId"`
+	GroupName               string                    `json:"groupName,omitempty"`
+	PreferredChannels       []string                  `json:"preferredChannels"`
+	RoutingRules            []NotificationRoutingRule `json:"routingRules"`
+	PersonalChannelTargets  map[string]string         `json:"personalChannelTargets,omitempty"`
+	APIKeyPrefix            string                    `json:"apiKeyPrefix"`
+	APIKeyMasked            string                    `json:"apiKeyMasked"`
+	APIKeyCreatedAt         string                    `json:"apiKeyCreatedAt,omitempty"`
+	APIKeyExpiresAt         *string                   `json:"apiKeyExpiresAt,omitempty"`
+	SendKeyPrefix           string                    `json:"sendKeyPrefix,omitempty"`
+	SendKeyMasked           string                    `json:"sendKeyMasked,omitempty"`
+	SendKeyCreatedAt        string                    `json:"sendKeyCreatedAt,omitempty"`
+	SendKeyExpiresAt        *string                   `json:"sendKeyExpiresAt,omitempty"`
+	WebhookTokenPrefix      string                    `json:"webhookTokenPrefix,omitempty"`
+	WebhookTokenMasked      string                    `json:"webhookTokenMasked,omitempty"`
+	WebhookTokenCreatedAt   string                    `json:"webhookTokenCreatedAt,omitempty"`
+	WebhookTokenExpiresAt   *string                   `json:"webhookTokenExpiresAt,omitempty"`
+	WebhookSecretConfigured bool                      `json:"webhookSecretConfigured"`
+	SMTPUsername            string                    `json:"smtpUsername,omitempty"`
+	SMTPPasswordPrefix      string                    `json:"smtpPasswordPrefix,omitempty"`
+	SMTPPasswordMasked      string                    `json:"smtpPasswordMasked,omitempty"`
+	SMTPPasswordConfigured  bool                      `json:"smtpPasswordConfigured"`
+	SMTPPasswordCreatedAt   string                    `json:"smtpPasswordCreatedAt,omitempty"`
+	SMTPPasswordExpiresAt   *string                   `json:"smtpPasswordExpiresAt,omitempty"`
+	Status                  string                    `json:"status"`
+	DeleteProtected         bool                      `json:"deleteProtected,omitempty"`
+	OIDCProvider            string                    `json:"oidcProvider,omitempty"`
+	HasLocalPassword        bool                      `json:"hasLocalPassword"`
+	OAuthIdentities         []OAuthIdentity           `json:"oauthIdentities"`
+	LastLoginAt             string                    `json:"lastLoginAt,omitempty"`
+	CreatedAt               string                    `json:"createdAt"`
 }
 
 type UserGroup struct {
@@ -258,6 +296,7 @@ type UserGroup struct {
 	RateLimitPerMin int      `json:"rateLimitPerMin"`
 	AllowedChannels []string `json:"allowedChannels"`
 	MemberCount     int      `json:"memberCount,omitempty"`
+	Locked          bool     `json:"locked,omitempty"`
 	CreatedAt       string   `json:"createdAt"`
 }
 
@@ -370,6 +409,8 @@ type DeliveryLog struct {
 	ID                string               `json:"id"`
 	RequestID         string               `json:"requestId"`
 	Source            string               `json:"source"`
+	SourceTag         string               `json:"sourceTag,omitempty"`
+	MatchedRuleNames  []string             `json:"matchedRuleNames,omitempty"`
 	UserID            string               `json:"userId"`
 	Username          string               `json:"username"`
 	GroupID           string               `json:"groupId"`
@@ -512,6 +553,14 @@ func generateSendKey() (raw, prefix, masked, hash string) {
 func generateSMTPPassword() (raw, prefix, masked, hash string) {
 	raw = "ntf_smtp_" + randomHex(16)
 	prefix = raw[:15]
+	masked = prefix + "••••••••" + raw[len(raw)-4:]
+	hash = hashToken(raw)
+	return
+}
+
+func generateWebhookToken() (raw, prefix, masked, hash string) {
+	raw = "ntf_whk_" + randomHex(16)
+	prefix = raw[:14]
 	masked = prefix + "••••••••" + raw[len(raw)-4:]
 	hash = hashToken(raw)
 	return

@@ -246,6 +246,11 @@ export function WebPushPanel({
                 </strong>
               </span>
             </div>
+            <p className="mt-2 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+              {isEn
+                ? 'Desktop Persistence: Normal / High / Critical pushes now enforce requireInteraction + action buttons so Windows Edge alerts stay visible until dismissed, and both title + content render on Windows & Android Edge. If an existing device still shows old behavior, click Subscribe again to refresh Service Worker v2.'
+                : '桌面常驻与正文完整展示：已升级 Service Worker v2，normal / high / critical 级别推送默认启用 requireInteraction 常驻提醒与操作按钮，电脑端 Edge 不再秒消，Windows 与手机端 Edge 均完整显示标题与正文（如旧设备仍缓存旧版 SW，重新点击一次“开启推送”即可刷新）。'}
+            </p>
           </div>
 
           {!isInstalled && (isInstallable || isIOS) && (

@@ -54,7 +54,7 @@ type WebPushResult struct {
 }
 
 // BuildWebPushPayload constructs the JSON notification payload consumed by /sw.js.
-func BuildWebPushPayload(title, content, priority, targetURL, requestID string) ([]byte, error) {
+func BuildWebPushPayload(title, content, priority, targetURL, requestID, source string) ([]byte, error) {
 	safeTitle := strings.TrimSpace(title)
 	if safeTitle == "" {
 		safeTitle = "notify"
@@ -75,20 +75,30 @@ func BuildWebPushPayload(title, content, priority, targetURL, requestID string) 
 	if targetURL == "" {
 		targetURL = "/"
 	}
-	tag := "notify-push"
+	if source == "" {
+		source = "api"
+	}
+	nowMs := time.Now().UnixMilli()
+	tag := fmt.Sprintf("notify-%d", nowMs)
 	if requestID != "" {
 		tag = "notify-" + requestID
 	}
+	requireInteraction := priority != "low"
 	return json.Marshal(map[string]any{
-		"title":     safeTitle,
-		"body":      safeBody,
-		"icon":      "/pwa-192x192.png",
-		"badge":     "/pwa-192x192.png",
-		"priority":  priority,
-		"url":       targetURL,
-		"requestId": requestID,
-		"tag":       tag,
-		"timestamp": time.Now().UnixMilli(),
+		"title":              safeTitle,
+		"body":               safeBody,
+		"content":            safeBody,
+		"icon":               "/pwa-192x192.png",
+		"badge":              "/pwa-192x192.png",
+		"priority":           priority,
+		"requireInteraction": requireInteraction,
+		"silent":             false,
+		"renotify":           true,
+		"source":             source,
+		"url":                targetURL,
+		"requestId":          requestID,
+		"tag":                tag,
+		"timestamp":          nowMs,
 	})
 }
 

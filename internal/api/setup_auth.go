@@ -352,41 +352,56 @@ func (s *Server) userDTOLocked(u StoredUser) UserAccountDTO {
 	if prefs == nil {
 		prefs = []string{}
 	}
+	rules := u.RoutingRules
+	if rules == nil {
+		rules = []NotificationRoutingRule{}
+	}
 	ids := u.OAuthIdentities
 	if ids == nil {
 		ids = []OAuthIdentity{}
 	}
 	return UserAccountDTO{
-		ID:                     u.ID,
-		Username:               u.Username,
-		Email:                  u.Email,
-		DisplayName:            u.DisplayName,
-		Role:                   u.Role,
-		GroupID:                u.GroupID,
-		GroupName:              groupName,
-		PreferredChannels:      prefs,
-		PersonalChannelTargets: u.PersonalChannelTargets,
-		APIKeyPrefix:           u.APIKeyPrefix,
-		APIKeyMasked:           u.APIKeyMasked,
-		APIKeyCreatedAt:        u.APIKeyCreatedAt,
-		APIKeyExpiresAt:        u.APIKeyExpiresAt,
-		SendKeyPrefix:          u.SendKeyPrefix,
-		SendKeyMasked:          u.SendKeyMasked,
-		SendKeyCreatedAt:       u.SendKeyCreatedAt,
-		SendKeyExpiresAt:       u.SendKeyExpiresAt,
-		SMTPUsername:           u.SMTPUsername,
-		SMTPPasswordPrefix:     u.SMTPPasswordPrefix,
-		SMTPPasswordMasked:     u.SMTPPasswordMasked,
-		SMTPPasswordConfigured: u.SMTPPasswordHash != "",
-		SMTPPasswordCreatedAt:  u.SMTPPasswordCreatedAt,
-		SMTPPasswordExpiresAt:  u.SMTPPasswordExpiresAt,
-		Status:                 u.Status,
-		OIDCProvider:           u.OIDCProvider,
-		HasLocalPassword:       u.HasLocalPassword,
-		OAuthIdentities:        ids,
-		LastLoginAt:            u.LastLoginAt,
-		CreatedAt:              u.CreatedAt,
+		ID:                      u.ID,
+		Username:                u.Username,
+		Email:                   u.Email,
+		DisplayName:             u.DisplayName,
+		Role:                    u.Role,
+		GroupID:                 u.GroupID,
+		GroupName:               groupName,
+		PreferredChannels:       prefs,
+		RoutingRules:            rules,
+		PersonalChannelTargets:  u.PersonalChannelTargets,
+		APIKeyPrefix:            u.APIKeyPrefix,
+		APIKeyMasked:            u.APIKeyMasked,
+		APIKeyCreatedAt:         u.APIKeyCreatedAt,
+		APIKeyExpiresAt:         u.APIKeyExpiresAt,
+		SendKeyPrefix:           u.SendKeyPrefix,
+		SendKeyMasked:           u.SendKeyMasked,
+		SendKeyCreatedAt:        u.SendKeyCreatedAt,
+		SendKeyExpiresAt:        u.SendKeyExpiresAt,
+		WebhookTokenPrefix:      u.WebhookTokenPrefix,
+		WebhookTokenMasked:      u.WebhookTokenMasked,
+		WebhookTokenCreatedAt:   u.WebhookTokenCreatedAt,
+		WebhookTokenExpiresAt:   u.WebhookTokenExpiresAt,
+		WebhookSecretConfigured: strings.TrimSpace(u.WebhookSecret) != "",
+		SMTPUsername:            u.SMTPUsername,
+		SMTPPasswordPrefix:      u.SMTPPasswordPrefix,
+		SMTPPasswordMasked:      u.SMTPPasswordMasked,
+		SMTPPasswordConfigured:  u.SMTPPasswordHash != "",
+		SMTPPasswordCreatedAt:   u.SMTPPasswordCreatedAt,
+		SMTPPasswordExpiresAt:   u.SMTPPasswordExpiresAt,
+		Status:                  u.Status,
+		DeleteProtected:         u.DeleteProtected,
+		OIDCProvider:            u.OIDCProvider,
+		HasLocalPassword:        u.HasLocalPassword,
+		OAuthIdentities:         ids,
+		LastLoginAt:             u.LastLoginAt,
+		CreatedAt:               u.CreatedAt,
 	}
+}
+
+func isAdminUser(u StoredUser) bool {
+	return u.Role == "super_admin" || u.Role == "admin"
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -699,6 +714,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, apiPrefix, apiMasked, apiHash := generateAPIKey()
 	_, sendPrefix, sendMasked, sendHash := generateSendKey()
+	_, whkPrefix, whkMasked, whkHash := generateWebhookToken()
 	_, smtpPrefix, smtpMasked, smtpHash := generateSMTPPassword()
 
 	adminGroup := UserGroup{
@@ -710,6 +726,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		MonthlyQuota:    0,
 		RateLimitPerMin: 0,
 		AllowedChannels: []string{"smtp", "webhook", "wecom", "dingtalk", "feishu", "telegram", "slack", "bark", "pushplus", "webpush"},
+		Locked:          true,
 		CreatedAt:       now,
 	}
 	adminUser := StoredUser{
@@ -721,6 +738,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		Role:                  "super_admin",
 		GroupID:               adminGroup.ID,
 		PreferredChannels:     []string{},
+		RoutingRules:          []NotificationRoutingRule{},
 		APIKeyPrefix:          apiPrefix,
 		APIKeyMasked:          apiMasked,
 		APIKeyHash:            apiHash,
@@ -729,12 +747,17 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		SendKeyMasked:         sendMasked,
 		SendKeyHash:           sendHash,
 		SendKeyCreatedAt:      now,
+		WebhookTokenPrefix:    whkPrefix,
+		WebhookTokenMasked:    whkMasked,
+		WebhookTokenHash:      whkHash,
+		WebhookTokenCreatedAt: now,
 		SMTPUsername:          username,
 		SMTPPasswordPrefix:    smtpPrefix,
 		SMTPPasswordMasked:    smtpMasked,
 		SMTPPasswordHash:      smtpHash,
 		SMTPPasswordCreatedAt: now,
 		Status:                "active",
+		DeleteProtected:       true,
 		OIDCProvider:          "local",
 		HasLocalPassword:      true,
 		OAuthIdentities:       []OAuthIdentity{},

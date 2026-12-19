@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/smtp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,6 +29,7 @@ type Relay struct {
 	Username            string
 	Password            string
 	FromAddress         string
+	FromName            string
 	TLSMode             string // starttls | smtps | none
 	Priority            int
 	Weight              int
@@ -268,8 +270,13 @@ func (p *Pool) Send(ctx context.Context, to, subject, body string) (string, []At
 
 func sendSingleSMTP(ctx context.Context, r *Relay, to, subject, body string) error {
 	addr := fmt.Sprintf("%s:%d", r.Host, r.Port)
+	fromHeader := r.FromAddress
+	cleanName := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\"", "").Replace(r.FromName))
+	if cleanName != "" {
+		fromHeader = fmt.Sprintf("\"%s\" <%s>", cleanName, r.FromAddress)
+	}
 	msg := []byte(fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n",
-		r.FromAddress, to, subject, body))
+		fromHeader, to, subject, body))
 
 	var auth smtp.Auth
 	if r.Username != "" {

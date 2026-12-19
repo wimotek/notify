@@ -469,6 +469,7 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, apiPrefix, apiMasked, apiHash := generateAPIKey()
 	_, sendPrefix, sendMasked, sendHash := generateSendKey()
+	_, whkPrefix, whkMasked, whkHash := generateWebhookToken()
 	_, smtpPrefix, smtpMasked, smtpHash := generateSMTPPassword()
 
 	userID := "usr_" + randomHex(6)
@@ -481,6 +482,7 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		Role:                  "member", // Always non-admin role for self-registration
 		GroupID:               groupID,
 		PreferredChannels:     []string{},
+		RoutingRules:          []NotificationRoutingRule{},
 		APIKeyPrefix:          apiPrefix,
 		APIKeyMasked:          apiMasked,
 		APIKeyHash:            apiHash,
@@ -489,6 +491,10 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		SendKeyMasked:         sendMasked,
 		SendKeyHash:           sendHash,
 		SendKeyCreatedAt:      now,
+		WebhookTokenPrefix:    whkPrefix,
+		WebhookTokenMasked:    whkMasked,
+		WebhookTokenHash:      whkHash,
+		WebhookTokenCreatedAt: now,
 		SMTPUsername:          username,
 		SMTPPasswordPrefix:    smtpPrefix,
 		SMTPPasswordMasked:    smtpMasked,

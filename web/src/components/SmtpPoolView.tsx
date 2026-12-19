@@ -5,10 +5,12 @@ import {
   CalendarClock,
   Check,
   CheckCircle2,
+  Pause,
   Play,
   Plus,
   RefreshCw,
   Save,
+  Search,
   Send,
   ShieldAlert,
   Trash2,
@@ -136,6 +138,7 @@ export function SmtpPoolView({
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [fromAddress, setFromAddress] = useState('no-reply@acme-sme.io');
+  const [fromName, setFromName] = useState('Notify Platform');
   const [verifiedDomainsInput, setVerifiedDomainsInput] = useState('acme-sme.io');
   const [priority, setPriority] = useState('4');
   const [weight, setWeight] = useState('2');
@@ -152,6 +155,7 @@ export function SmtpPoolView({
   const [editingRelay, setEditingRelay] = useState<SmtpRelay | null>(null);
   const [editName, setEditName] = useState('');
   const [editFromAddress, setEditFromAddress] = useState('');
+  const [editFromName, setEditFromName] = useState('');
   const [editVerifiedDomains, setEditVerifiedDomains] = useState('');
   const [editPriority, setEditPriority] = useState('1');
   const [editWeight, setEditWeight] = useState('1');
@@ -162,6 +166,13 @@ export function SmtpPoolView({
   const [editMonthlyDay, setEditMonthlyDay] = useState('1');
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+
+  // Inbound Queue search, filter, selection & batch actions state
+  const [queueSearch, setQueueSearch] = useState('');
+  const [queueStatusFilter, setQueueStatusFilter] = useState<'all' | SmtpQueueItem['status']>('all');
+  const [selectedQueueIds, setSelectedQueueIds] = useState<string[]>([]);
+  const [queueBatchBusy, setQueueBatchBusy] = useState(false);
+  const [pendingDeleteQueueIds, setPendingDeleteQueueIds] = useState<string[] | null>(null);
 
   // Inbound Gateway & Sender Rewrite state
   const [inEnabled, setInEnabled] = useState(true);
@@ -227,6 +238,7 @@ export function SmtpPoolView({
     setEditingRelay(relay);
     setEditName(relay.name);
     setEditFromAddress(relay.fromAddress);
+    setEditFromName(relay.fromName || 'Notify');
     setEditVerifiedDomains((relay.verifiedDomains || []).join(', '));
     setEditPriority(String(relay.priority));
     setEditWeight(String(relay.weight));
@@ -236,6 +248,20 @@ export function SmtpPoolView({
     setEditMinuteUtc(String(relay.dailyResetMinuteUtc ?? 0));
     setEditMonthlyDay(String(relay.monthlyResetDay ?? 1));
     setEditError(null);
+  };
+
+  const getFromDomainMismatch = (email: string, domainsCsv: string): { emailDomain: string; domains: string[] } | null => {
+    const trimmedEmail = email.trim().toLowerCase();
+    const atIdx = trimmedEmail.lastIndexOf('@');
+    if (atIdx <= 0) return null;
+    const emailDomain = trimmedEmail.slice(atIdx + 1);
+    const domains = domainsCsv
+      .split(',')
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean);
+    if (!emailDomain || domains.length === 0) return null;
+    if (domains.includes(emailDomain)) return null;
+    return { emailDomain, domains };
   };
 
   const handleStrategyChange = async (next: SmtpRoutingStrategy) => {
@@ -267,6 +293,7 @@ export function SmtpPoolView({
           username: username.trim(),
           password,
           fromAddress: fromAddress.trim(),
+          fromName: fromName.trim() || 'Notify',
           verifiedDomains: verifiedDomainsInput
             .split(',')
             .map((d) => d.trim())
@@ -318,6 +345,7 @@ export function SmtpPoolView({
         body: {
           name: editName.trim(),
           fromAddress: editFromAddress.trim(),
+          fromName: editFromName.trim() || 'Notify',
           verifiedDomains: editVerifiedDomains
             .split(',')
             .map((dom) => dom.trim())
@@ -428,6 +456,57 @@ export function SmtpPoolView({
     }
   };
 
+  const handleBatchQueueAction = async (action: 'pause' | 'resume', ids: string[]) => {
+    if (ids.length === 0) return;
+    setQueueBatchBusy(true);
+    try {
+      const endpoint = action === 'pause' ? '/api/smtp/queue/batch-pause' : '/api/smtp/queue/batch-resume';
+      const res = await apiRequest<{ updated: number }>(endpoint, {
+        method: 'POST',
+        body: { ids },
+      });
+      onNotify(
+        'success',
+        action === 'pause'
+          ? isEn
+            ? `Paused ${res.updated} queue item(s)`
+            : `已暂停 ${res.updated} 条队列任务`
+          : isEn
+            ? `Resumed ${res.updated} queue item(s)`
+            : `已恢复 ${res.updated} 条队列任务`
+      );
+      setSelectedQueueIds((prev) => prev.filter((id) => !ids.includes(id)));
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof ApiError ? err.message : 'Queue action failed');
+    } finally {
+      setQueueBatchBusy(false);
+    }
+  };
+
+  const handleConfirmBatchDeleteQueue = async () => {
+    if (!pendingDeleteQueueIds || pendingDeleteQueueIds.length === 0) return;
+    setQueueBatchBusy(true);
+    try {
+      const ids = pendingDeleteQueueIds;
+      const res = await apiRequest<{ deleted: number }>('/api/smtp/queue/batch-delete', {
+        method: 'POST',
+        body: { ids },
+      });
+      onNotify(
+        'warning',
+        isEn ? `Deleted ${res.deleted} queue item(s)` : `已删除 ${res.deleted} 条队列记录`
+      );
+      setSelectedQueueIds((prev) => prev.filter((id) => !ids.includes(id)));
+      setPendingDeleteQueueIds(null);
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof ApiError ? err.message : 'Delete failed');
+    } finally {
+      setQueueBatchBusy(false);
+    }
+  };
+
   const toggleAlertChannel = (ch: ChannelType) => {
     setAlChannels((prev) => (prev.includes(ch) ? prev.filter((x) => x !== ch) : [...prev, ch]));
   };
@@ -488,7 +567,43 @@ export function SmtpPoolView({
   const createSchedulePreview = formatUtcAndBeijingSchedule(Number(dailyResetHourUtc) || 0, Number(dailyResetMinuteUtc) || 0);
   const editSchedulePreview = formatUtcAndBeijingSchedule(Number(editHourUtc) || 0, Number(editMinuteUtc) || 0);
   const pendingQueueCount = queue.filter((q) => q.status === 'queued' || q.status === 'retrying').length;
+  const pausedQueueCount = queue.filter((q) => q.status === 'paused').length;
   const unackAlertCount = alerts.filter((a) => !a.acknowledged).length;
+
+  const filteredQueue = queue.filter((q) => {
+    if (queueStatusFilter !== 'all' && q.status !== queueStatusFilter) return false;
+    const kw = queueSearch.trim().toLowerCase();
+    if (!kw) return true;
+    return [
+      q.id,
+      q.subject,
+      q.clientApp,
+      q.clientFrom,
+      q.to,
+      q.username,
+      q.relayUsed || '',
+      q.error || '',
+    ].some((field) => field.toLowerCase().includes(kw));
+  });
+
+  const filteredQueueIds = filteredQueue.map((q) => q.id);
+  const selectedInViewCount = filteredQueueIds.filter((id) => selectedQueueIds.includes(id)).length;
+  const allFilteredSelected = filteredQueueIds.length > 0 && selectedInViewCount === filteredQueueIds.length;
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      setSelectedQueueIds((prev) => prev.filter((id) => !filteredQueueIds.includes(id)));
+    } else {
+      setSelectedQueueIds((prev) => Array.from(new Set([...prev, ...filteredQueueIds])));
+    }
+  };
+
+  const toggleSelectQueueId = (id: string) => {
+    setSelectedQueueIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const createMismatch = getFromDomainMismatch(fromAddress, verifiedDomainsInput);
+  const editMismatch = getFromDomainMismatch(editFromAddress, editVerifiedDomains);
 
   return (
     <div className="space-y-6">
@@ -1000,8 +1115,8 @@ export function SmtpPoolView({
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {isEn
-                    ? `${queue.length} total items · ${pendingQueueCount} pending/retrying`
-                    : `共 ${queue.length} 封记录 · 待消费 / 重试中 ${pendingQueueCount} 封`}
+                    ? `${queue.length} total · ${pendingQueueCount} pending · ${pausedQueueCount} paused`
+                    : `共 ${queue.length} 封记录 · 待消费 ${pendingQueueCount} 封 · 已暂停 ${pausedQueueCount} 封`}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1017,11 +1132,87 @@ export function SmtpPoolView({
               </div>
             </div>
 
+            {/* Search, Status Filter & Batch Actions Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-5 py-3 dark:border-slate-800 dark:bg-slate-950/40">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="search"
+                    aria-label={isEn ? 'Search SMTP queue' : '搜索 SMTP 队列'}
+                    value={queueSearch}
+                    onChange={(e) => setQueueSearch(e.target.value)}
+                    placeholder={isEn ? 'Search subject, ID, recipient, relay...' : '搜索主题、ID、收件人、来源或中继...'}
+                    className="w-60 rounded-md border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-800 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  />
+                </div>
+                <select
+                  aria-label={isEn ? 'Filter queue by status' : '按状态筛选队列'}
+                  value={queueStatusFilter}
+                  onChange={(e) => setQueueStatusFilter(e.target.value as 'all' | SmtpQueueItem['status'])}
+                  className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  <option value="all">{isEn ? 'All statuses' : '全部状态'}</option>
+                  <option value="queued">{isEn ? 'Queued' : '排队中 (queued)'}</option>
+                  <option value="retrying">{isEn ? 'Retrying' : '重试中 (retrying)'}</option>
+                  <option value="paused">{isEn ? 'Paused' : '已暂停 (paused)'}</option>
+                  <option value="delivered">{isEn ? 'Delivered' : '已投递 (delivered)'}</option>
+                  <option value="dead_letter">{isEn ? 'Dead letter' : '死信失败 (dead_letter)'}</option>
+                </select>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedQueueIds.length > 0 && (
+                  <>
+                    <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                      {isEn ? `${selectedQueueIds.length} selected` : `已选 ${selectedQueueIds.length} 项`}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={queueBatchBusy}
+                      onClick={() => handleBatchQueueAction('pause', selectedQueueIds)}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300"
+                    >
+                      <Pause className="h-3 w-3" />
+                      {isEn ? 'Batch Pause' : '批量暂停'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={queueBatchBusy}
+                      onClick={() => handleBatchQueueAction('resume', selectedQueueIds)}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
+                    >
+                      <Play className="h-3 w-3" />
+                      {isEn ? 'Batch Resume' : '批量恢复'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={queueBatchBusy}
+                      onClick={() => setPendingDeleteQueueIds([...selectedQueueIds])}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-300"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      {isEn ? 'Batch Delete' : '批量删除'}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[780px] text-left text-xs">
+              <table className="w-full min-w-[840px] text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                    <th className="px-5 py-3 font-medium">Queue ID</th>
+                    <th className="w-10 px-4 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={isEn ? 'Select all visible queue items' : '全选当前列表队列'}
+                        checked={allFilteredSelected}
+                        onChange={toggleSelectAllFiltered}
+                        className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                      />
+                    </th>
+                    <th className="px-3 py-3 font-medium">Queue ID</th>
                     <th className="px-4 py-3 font-medium">{isEn ? 'Client & Subject' : '来源客户端与主题'}</th>
                     <th className="px-4 py-3 font-medium">{isEn ? 'Sender Rewrite Trace' : '发件人重写结果'}</th>
                     <th className="px-4 py-3 font-medium">{isEn ? 'Relay Used' : '投递中继池'}</th>
@@ -1030,64 +1221,121 @@ export function SmtpPoolView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                  {queue.length === 0 ? (
+                  {filteredQueue.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-5 py-8 text-center text-slate-500 dark:text-slate-400">
+                      <td colSpan={7} className="px-5 py-8 text-center text-slate-500 dark:text-slate-400">
                         {t.common.noData}
                       </td>
                     </tr>
                   ) : (
-                    queue.map((q) => (
-                      <tr key={q.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                        <td className="px-5 py-3 font-mono text-slate-600 dark:text-slate-400">
-                          <div>{q.id}</div>
-                          <div className="text-[10px]">{q.username}</div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="font-semibold text-slate-900 dark:text-slate-100">{q.subject}</div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            {q.clientApp} · {q.clientFrom} → {q.to}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                          {q.senderRewrite ? (
-                            <>
-                              <div className="text-slate-800 dark:text-slate-200">{q.senderRewrite.headerFrom}</div>
-                              {q.senderRewrite.replyTo && <div>Reply-To: {q.senderRewrite.replyTo}</div>}
-                            </>
-                          ) : (
-                            <span>{isEn ? 'Awaiting relay dispatch' : '等待出队分配中继池'}</span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 font-mono text-slate-700 dark:text-slate-300">{q.relayUsed || '—'}</td>
-                        <td className="px-4 py-3 font-mono uppercase whitespace-nowrap">
-                          <span
-                            className={
-                              q.status === 'delivered'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : q.status === 'queued' || q.status === 'retrying'
-                                  ? 'text-amber-700 dark:text-amber-400'
-                                  : 'text-rose-700 dark:text-rose-400'
-                            }
-                          >
-                            {q.status}
-                          </span>
-                          {q.error && <div className="mt-0.5 max-w-[200px] truncate normal-case text-[10px] text-rose-500">{q.error}</div>}
-                        </td>
-                        <td className="px-5 py-3 text-right whitespace-nowrap">
-                          {q.status !== 'delivered' && (
-                            <button
-                              type="button"
-                              onClick={() => handleRetryQueueItem(q.id)}
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    filteredQueue.map((q) => {
+                      const checked = selectedQueueIds.includes(q.id);
+                      return (
+                        <tr
+                          key={q.id}
+                          className={
+                            checked
+                              ? 'bg-blue-50/40 dark:bg-blue-950/20'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                          }
+                        >
+                          <td className="px-4 py-3">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${q.id}`}
+                              checked={checked}
+                              onChange={() => toggleSelectQueueId(q.id)}
+                              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                            />
+                          </td>
+                          <td className="px-3 py-3 font-mono text-slate-600 dark:text-slate-400">
+                            <div>{q.id}</div>
+                            <div className="text-[10px]">{q.username}</div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-semibold text-slate-900 dark:text-slate-100">{q.subject}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {q.clientApp} · {q.clientFrom} → {q.to}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                            {q.senderRewrite ? (
+                              <>
+                                <div className="text-slate-800 dark:text-slate-200">{q.senderRewrite.headerFrom}</div>
+                                {q.senderRewrite.replyTo && <div>Reply-To: {q.senderRewrite.replyTo}</div>}
+                              </>
+                            ) : (
+                              <span>{isEn ? 'Awaiting relay dispatch' : '等待出队分配中继池'}</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 font-mono text-slate-700 dark:text-slate-300">{q.relayUsed || '—'}</td>
+                          <td className="px-4 py-3 font-mono uppercase whitespace-nowrap">
+                            <span
+                              className={
+                                q.status === 'delivered'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : q.status === 'queued' || q.status === 'retrying'
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : q.status === 'paused'
+                                      ? 'text-slate-500 dark:text-slate-400'
+                                      : 'text-rose-700 dark:text-rose-400'
+                              }
                             >
-                              <RefreshCw className="h-3 w-3" />
-                              {isEn ? 'Dispatch' : '立即投递'}
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))
+                              {q.status}
+                            </span>
+                            {q.error && (
+                              <div className="mt-0.5 max-w-[200px] truncate normal-case text-[10px] text-rose-500">
+                                {q.error}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              {(q.status === 'queued' || q.status === 'retrying') && (
+                                <button
+                                  type="button"
+                                  disabled={queueBatchBusy}
+                                  onClick={() => handleBatchQueueAction('pause', [q.id])}
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                >
+                                  <Pause className="h-3 w-3" />
+                                  {isEn ? 'Pause' : '暂停'}
+                                </button>
+                              )}
+                              {q.status === 'paused' && (
+                                <button
+                                  type="button"
+                                  disabled={queueBatchBusy}
+                                  onClick={() => handleBatchQueueAction('resume', [q.id])}
+                                  className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                                >
+                                  <Play className="h-3 w-3" />
+                                  {isEn ? 'Resume' : '恢复'}
+                                </button>
+                              )}
+                              {q.status !== 'delivered' && q.status !== 'paused' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRetryQueueItem(q.id)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                >
+                                  <RefreshCw className="h-3 w-3" />
+                                  {isEn ? 'Dispatch' : '投递'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={isEn ? `Delete queue item ${q.id}` : `删除队列记录 ${q.id}`}
+                                onClick={() => setPendingDeleteQueueIds([q.id])}
+                                className="inline-flex items-center rounded-md border border-slate-200 bg-white p-1 text-slate-500 hover:border-rose-300 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1353,31 +1601,62 @@ export function SmtpPoolView({
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label htmlFor="edit-from-addr" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    {isEn ? 'Verified From Address' : '已认证发件邮箱'}
+                    {isEn ? 'Verified From Address' : '已认证发件邮箱 (Verified From)'}
                   </label>
                   <input
                     id="edit-from-addr"
                     type="email"
                     value={editFromAddress}
                     onChange={(e) => setEditFromAddress(e.target.value)}
+                    placeholder="noreply@updates.example.com"
                     className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
                 <div>
-                  <label htmlFor="edit-domains" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    {isEn ? 'Verified Domains' : '已认证域名（逗号分隔）'}
+                  <label htmlFor="edit-from-name" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {isEn ? 'Default Sender Name' : '默认发件人显示名 (From Name)'}
                   </label>
                   <input
-                    id="edit-domains"
+                    id="edit-from-name"
                     type="text"
-                    value={editVerifiedDomains}
-                    onChange={(e) => setEditVerifiedDomains(e.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    value={editFromName}
+                    onChange={(e) => setEditFromName(e.target.value)}
+                    placeholder="Notify Platform"
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label htmlFor="edit-domains" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {isEn ? 'Verified Domains (comma-separated)' : '已认证域名白名单 (Verified Domains，英文逗号分隔)'}
+                </label>
+                <input
+                  id="edit-domains"
+                  type="text"
+                  value={editVerifiedDomains}
+                  onChange={(e) => setEditVerifiedDomains(e.target.value)}
+                  placeholder="updates.wimotek.com"
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  {isEn
+                    ? 'Must match the exact domain verified in your provider (e.g. Resend subdomain updates.wimotek.com requires noreply@updates.wimotek.com). Third-party apps can still pass their own display name.'
+                    : '填写在 Resend/Brevo 后台完成 DNS 验证的精确域名（例如仅验证了 updates.wimotek.com 时，发件邮箱须填 noreply@updates.wimotek.com，此处填 updates.wimotek.com）；第三方系统传入发件人名称时会自动保留。'}
+                </p>
+                {editMismatch && (
+                  <div className="mt-2 flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {isEn
+                        ? `From address domain "@${editMismatch.emailDomain}" is not in Verified Domains (${editMismatch.domains.join(', ')}). Providers like Resend will reject unverified domains.`
+                        : `注意：发件邮箱域名「@${editMismatch.emailDomain}」不在已认证域名列表（${editMismatch.domains.join(', ')}）中。Resend 等服务商若仅认证了子域名，使用根域名发信会被拒收。`}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -1629,29 +1908,59 @@ export function SmtpPoolView({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="smtp-from" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Verified From Address
+                    {isEn ? 'Verified From Address' : '已认证发件邮箱 (Verified From)'}
                   </label>
                   <input
                     id="smtp-from"
                     type="email"
                     value={fromAddress}
                     onChange={(e) => setFromAddress(e.target.value)}
+                    placeholder="noreply@updates.wimotek.com"
                     className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
                 <div>
-                  <label htmlFor="smtp-domains" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Verified Domains (comma)
+                  <label htmlFor="smtp-from-name" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {isEn ? 'Default Sender Name' : '默认发件人显示名 (From Name)'}
                   </label>
                   <input
-                    id="smtp-domains"
+                    id="smtp-from-name"
                     type="text"
-                    value={verifiedDomainsInput}
-                    onChange={(e) => setVerifiedDomainsInput(e.target.value)}
-                    placeholder="acme-sme.io, alerts.acme.io"
-                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    value={fromName}
+                    onChange={(e) => setFromName(e.target.value)}
+                    placeholder="Notify Platform"
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label htmlFor="smtp-domains" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {isEn ? 'Verified Domains (comma-separated)' : '已认证域名白名单 (Verified Domains，英文逗号分隔)'}
+                </label>
+                <input
+                  id="smtp-domains"
+                  type="text"
+                  value={verifiedDomainsInput}
+                  onChange={(e) => setVerifiedDomainsInput(e.target.value)}
+                  placeholder="updates.wimotek.com"
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  {isEn
+                    ? 'Enter exact domains verified via DNS (SPF/DKIM) in Resend/Brevo. If you verified a subdomain like updates.wimotek.com, set Verified From Address to noreply@updates.wimotek.com. Third-party client display names & Reply-To are preserved automatically.'
+                    : '填写在 Resend/Brevo 完成 DNS (SPF/DKIM) 认证的精确域名：若认证的是子域名 updates.wimotek.com，发件邮箱须填 noreply@updates.wimotek.com（不能直接用未认证的根域名），此处填 updates.wimotek.com。第三方系统通过 SMTP 接入时自带的发件人显示名与 Reply-To 会自动保留。'}
+                </p>
+                {createMismatch && (
+                  <div className="mt-2 flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {isEn
+                        ? `From address domain "@${createMismatch.emailDomain}" does not match Verified Domains (${createMismatch.domains.join(', ')}).`
+                        : `注意：发件邮箱域名「@${createMismatch.emailDomain}」未包含在已认证域名（${createMismatch.domains.join(', ')}）中，Resend 可能会拒信。`}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -1793,6 +2102,45 @@ export function SmtpPoolView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Batch / Single Queue Delete Confirmation Modal */}
+      {pendingDeleteQueueIds && pendingDeleteQueueIds.length > 0 && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="smtp-queue-delete-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <h2 id="smtp-queue-delete-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              {isEn ? 'Delete Queue Records?' : '确认删除队列记录？'}
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              {isEn
+                ? `You are about to permanently remove ${pendingDeleteQueueIds.length} SMTP queue item(s). Pending messages will no longer be dispatched.`
+                : `即将永久删除选中的 ${pendingDeleteQueueIds.length} 条 SMTP 队列记录。未投递的邮件将不会继续发送，此操作不可撤销。`}
+            </p>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={queueBatchBusy}
+                onClick={() => setPendingDeleteQueueIds(null)}
+                className="rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                {t.common.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={queueBatchBusy}
+                onClick={handleConfirmBatchDeleteQueue}
+                className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {queueBatchBusy ? t.common.loading : isEn ? 'Confirm Delete' : '确认删除'}
+              </button>
+            </div>
           </div>
         </div>
       )}

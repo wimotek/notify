@@ -39,18 +39,24 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/auth/oauth/register", s.handleOAuthRegister)
 	mux.HandleFunc("/api/auth/oauth/cancel-pending", s.handleOAuthCancelPending)
 
-	// User Self-Service Portal & Web Push
+	// User Self-Service Portal, Routing Rules, Inbound Webhook & Web Push
 	mux.HandleFunc("/api/me/portal", s.handleMePortal)
 	mux.HandleFunc("/api/me/preferences", s.handleMePreferences)
+	mux.HandleFunc("/api/me/routing-rules", s.handleMeRoutingRules)
+	mux.HandleFunc("/api/me/sendkey/test", s.handleMeSendKeyTest)
 	mux.HandleFunc("/api/me/rotate-sendkey", s.handleMeRotateSendKey)
 	mux.HandleFunc("/api/me/rotate-apikey", s.handleMeRotateAPIKey)
+	mux.HandleFunc("/api/me/rotate-webhook", s.handleMeRotateWebhook)
+	mux.HandleFunc("/api/me/webhook-secret", s.handleMeWebhookSecret)
+	mux.HandleFunc("/api/me/webhook/test", s.handleMeWebhookTest)
 	mux.HandleFunc("/api/me/smtp-credentials", s.handleMeSMTPCredentials)
 	mux.HandleFunc("/api/me/smtp-credentials/", s.handleMeSMTPCredentials)
 	mux.HandleFunc("/api/webpush/vapid-public-key", s.handleWebPushVAPID)
 	mux.HandleFunc("/api/me/webpush/", s.handleMeWebPush)
 
-	// Zero-Header Push Key Webhook Ingestion
+	// Zero-Header Push Key & Inbound Webhook Ingestion
 	mux.HandleFunc("/send/", s.handleSendKeyDispatch)
+	mux.HandleFunc("/webhook/", s.handleWebhookDispatch)
 
 	// Dashboard & Logs
 	mux.HandleFunc("/api/dashboard", s.handleDashboard)
@@ -367,6 +373,7 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 				"Channel connectivity test from notify console.",
 				"high",
 				"test_"+randomHex(4),
+				"test",
 			)
 			if delivered > 0 {
 				testOK = true
@@ -479,41 +486,48 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func toSMTPRelayDTO(rel StoredSMTPRelay) SMTPRelayDTO {
+	domains := rel.VerifiedDomains
+	if domains == nil {
+		domains = []string{}
+	}
 	return SMTPRelayDTO{
-		ID:                  rel.ID,
-		Name:                rel.Name,
-		Provider:            rel.Provider,
-		Host:                rel.Host,
-		Port:                rel.Port,
-		Username:            rel.Username,
-		HasPassword:         rel.Password != "",
-		FromAddress:         rel.FromAddress,
-		FromName:            rel.FromName,
-		TLSMode:             rel.TLSMode,
-		Priority:            rel.Priority,
-		Weight:              rel.Weight,
-		DailyLimit:          rel.DailyLimit,
-		MonthlyLimit:        rel.MonthlyLimit,
-		UsedToday:           rel.UsedToday,
-		UsedThisMonth:       rel.UsedThisMonth,
-		DailyResetHourUTC:   rel.DailyResetHourUTC,
-		DailyResetMinuteUTC: rel.DailyResetMinuteUTC,
-		MonthlyResetDay:     rel.MonthlyResetDay,
-		ResetTimezone:       rel.ResetTimezone,
-		LastDailyResetAt:    rel.LastDailyResetAt,
-		LastMonthlyResetAt:  rel.LastMonthlyResetAt,
-		MaxRetries:          rel.MaxRetries,
-		RetryBackoffMs:      rel.RetryBackoffMs,
-		Enabled:             rel.Enabled,
-		Status:              rel.Status,
-		ConsecutiveFailures: rel.ConsecutiveFailures,
-		LastError:           rel.LastError,
-		LastUsedAt:          rel.LastUsedAt,
+		ID:                    rel.ID,
+		Name:                  rel.Name,
+		Provider:              rel.Provider,
+		Host:                  rel.Host,
+		Port:                  rel.Port,
+		Username:              rel.Username,
+		HasPassword:           rel.Password != "",
+		FromAddress:           rel.FromAddress,
+		FromName:              rel.FromName,
+		VerifiedDomains:       domains,
+		SenderRewriteOverride: rel.SenderRewriteOverride,
+		TLSMode:               rel.TLSMode,
+		Priority:              rel.Priority,
+		Weight:                rel.Weight,
+		DailyLimit:            rel.DailyLimit,
+		MonthlyLimit:          rel.MonthlyLimit,
+		UsedToday:             rel.UsedToday,
+		UsedThisMonth:         rel.UsedThisMonth,
+		DailyResetHourUTC:     rel.DailyResetHourUTC,
+		DailyResetMinuteUTC:   rel.DailyResetMinuteUTC,
+		MonthlyResetDay:       rel.MonthlyResetDay,
+		ResetTimezone:         rel.ResetTimezone,
+		LastDailyResetAt:      rel.LastDailyResetAt,
+		LastMonthlyResetAt:    rel.LastMonthlyResetAt,
+		MaxRetries:            rel.MaxRetries,
+		RetryBackoffMs:        rel.RetryBackoffMs,
+		Enabled:               rel.Enabled,
+		Status:                rel.Status,
+		ConsecutiveFailures:   rel.ConsecutiveFailures,
+		LastError:             rel.LastError,
+		LastUsedAt:            rel.LastUsedAt,
 	}
 }
 
 func (s *Server) handleSMTPCollection(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
@@ -541,6 +555,10 @@ func (s *Server) handleSMTPCollection(w http.ResponseWriter, r *http.Request) {
 			"queue":         queue,
 		})
 	case http.MethodPost:
+		if !isAdminUser(actor) {
+			writeError(w, http.StatusForbidden, "Administrator privileges required")
+			return
+		}
 		var req StoredSMTPRelay
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -551,6 +569,13 @@ func (s *Server) handleSMTPCollection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.ID = "smtp_" + randomHex(6)
+		req.Name = strings.TrimSpace(req.Name)
+		req.Host = strings.TrimSpace(req.Host)
+		req.FromAddress = strings.TrimSpace(req.FromAddress)
+		req.FromName = strings.TrimSpace(req.FromName)
+		if req.FromName == "" {
+			req.FromName = "Notify"
+		}
 		if req.Provider == "" {
 			req.Provider = "custom"
 		}
@@ -591,8 +616,13 @@ func (s *Server) handleSMTPStrategy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	if !isAdminUser(actor) {
+		writeError(w, http.StatusForbidden, "Administrator privileges required")
 		return
 	}
 	var req struct {
@@ -614,8 +644,13 @@ func (s *Server) handleSMTPStrategy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSMTPItem(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	if !isAdminUser(actor) {
+		writeError(w, http.StatusForbidden, "Administrator privileges required")
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/smtp/")
@@ -645,6 +680,7 @@ func (s *Server) handleSMTPItem(w http.ResponseWriter, r *http.Request) {
 			Username:       target.Username,
 			Password:       target.Password,
 			FromAddress:    target.FromAddress,
+			FromName:       target.FromName,
 			TLSMode:        target.TLSMode,
 			Priority:       1,
 			Weight:         1,
@@ -691,6 +727,30 @@ func (s *Server) handleSMTPItem(w http.ResponseWriter, r *http.Request) {
 				if v, ok := req["fromAddress"].(string); ok && strings.TrimSpace(v) != "" {
 					rel.FromAddress = strings.TrimSpace(v)
 				}
+				if v, ok := req["fromName"].(string); ok {
+					rel.FromName = strings.TrimSpace(v)
+				}
+				if rawDomains, ok := req["verifiedDomains"]; ok {
+					domains := make([]string, 0)
+					switch dv := rawDomains.(type) {
+					case []any:
+						for _, item := range dv {
+							if ds := strings.TrimSpace(fmt.Sprint(item)); ds != "" && ds != "<nil>" {
+								domains = append(domains, ds)
+							}
+						}
+					case string:
+						for _, part := range strings.Split(dv, ",") {
+							if ds := strings.TrimSpace(part); ds != "" {
+								domains = append(domains, ds)
+							}
+						}
+					}
+					rel.VerifiedDomains = domains
+				}
+				if v, ok := req["senderRewriteOverride"].(string); ok {
+					rel.SenderRewriteOverride = strings.TrimSpace(v)
+				}
 				if v, ok := req["priority"].(float64); ok {
 					rel.Priority = int(v)
 				}
@@ -702,6 +762,15 @@ func (s *Server) handleSMTPItem(w http.ResponseWriter, r *http.Request) {
 				}
 				if v, ok := req["monthlyLimit"].(float64); ok {
 					rel.MonthlyLimit = int(v)
+				}
+				if v, ok := req["dailyResetHourUtc"].(float64); ok && v >= 0 && v <= 23 {
+					rel.DailyResetHourUTC = int(v)
+				}
+				if v, ok := req["dailyResetMinuteUtc"].(float64); ok && v >= 0 && v <= 59 {
+					rel.DailyResetMinuteUTC = int(v)
+				}
+				if v, ok := req["monthlyResetDay"].(float64); ok && v >= 1 && v <= 28 {
+					rel.MonthlyResetDay = int(v)
 				}
 				if v, ok := req["enabled"].(bool); ok {
 					rel.Enabled = v
@@ -735,7 +804,8 @@ func (s *Server) handleSMTPItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGroupsCollection(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
@@ -756,6 +826,10 @@ func (s *Server) handleGroupsCollection(w http.ResponseWriter, r *http.Request) 
 		s.mu.RUnlock()
 		writeJSON(w, http.StatusOK, map[string]any{"groups": out})
 	case http.MethodPost:
+		if !isAdminUser(actor) {
+			writeError(w, http.StatusForbidden, "Administrator privileges required")
+			return
+		}
 		var req UserGroup
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -766,8 +840,10 @@ func (s *Server) handleGroupsCollection(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		req.ID = "grp_" + randomHex(6)
+		req.Name = strings.TrimSpace(req.Name)
+		req.Description = strings.TrimSpace(req.Description)
 		if req.Slug == "" {
-			req.Slug = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(req.Name), " ", "-"))
+			req.Slug = strings.ToLower(strings.ReplaceAll(req.Name, " ", "-"))
 		}
 		if len(req.AllowedChannels) == 0 {
 			req.AllowedChannels = []string{"smtp", "webpush"}
@@ -784,12 +860,73 @@ func (s *Server) handleGroupsCollection(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleGroupItem(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
+	if !isAdminUser(actor) {
+		writeError(w, http.StatusForbidden, "Administrator privileges required")
+		return
+	}
 	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/groups/"), "/")
-	if r.Method == http.MethodDelete {
+
+	switch r.Method {
+	case http.MethodPut:
+		var req struct {
+			Name            *string  `json:"name"`
+			Description     *string  `json:"description"`
+			DailyQuota      *int     `json:"dailyQuota"`
+			MonthlyQuota    *int     `json:"monthlyQuota"`
+			RateLimitPerMin *int     `json:"rateLimitPerMin"`
+			AllowedChannels []string `json:"allowedChannels"`
+			Locked          *bool    `json:"locked"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for i := range s.state.Groups {
+			if s.state.Groups[i].ID == id {
+				g := &s.state.Groups[i]
+				if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+					g.Name = strings.TrimSpace(*req.Name)
+				}
+				if req.Description != nil {
+					g.Description = strings.TrimSpace(*req.Description)
+				}
+				if req.DailyQuota != nil && *req.DailyQuota >= 0 {
+					g.DailyQuota = *req.DailyQuota
+				}
+				if req.MonthlyQuota != nil && *req.MonthlyQuota >= 0 {
+					g.MonthlyQuota = *req.MonthlyQuota
+				}
+				if req.RateLimitPerMin != nil && *req.RateLimitPerMin >= 0 {
+					g.RateLimitPerMin = *req.RateLimitPerMin
+				}
+				if req.AllowedChannels != nil {
+					g.AllowedChannels = req.AllowedChannels
+				}
+				if req.Locked != nil {
+					g.Locked = *req.Locked
+				}
+				_ = s.saveStateLocked()
+				out := *g
+				for _, u := range s.state.Users {
+					if u.GroupID == out.ID {
+						out.MemberCount++
+					}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"group": out})
+				return
+			}
+		}
+		writeError(w, http.StatusNotFound, "Group not found")
+		return
+
+	case http.MethodDelete:
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if len(s.state.Groups) <= 1 {
@@ -798,7 +935,17 @@ func (s *Server) handleGroupItem(w http.ResponseWriter, r *http.Request) {
 		}
 		for i := range s.state.Groups {
 			if s.state.Groups[i].ID == id {
+				if s.state.Groups[i].Locked {
+					writeError(w, http.StatusBadRequest, "Group is locked and cannot be deleted. Unlock it first.")
+					return
+				}
 				s.state.Groups = append(s.state.Groups[:i], s.state.Groups[i+1:]...)
+				fallbackGroupID := s.state.Groups[0].ID
+				for ui := range s.state.Users {
+					if s.state.Users[ui].GroupID == id {
+						s.state.Users[ui].GroupID = fallbackGroupID
+					}
+				}
 				_ = s.saveStateLocked()
 				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 				return
@@ -806,12 +953,15 @@ func (s *Server) handleGroupItem(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusNotFound, "Group not found")
 		return
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
-	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 }
 
 func (s *Server) handleUsersCollection(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
@@ -825,6 +975,10 @@ func (s *Server) handleUsersCollection(w http.ResponseWriter, r *http.Request) {
 		s.mu.RUnlock()
 		writeJSON(w, http.StatusOK, map[string]any{"users": out})
 	case http.MethodPost:
+		if !isAdminUser(actor) {
+			writeError(w, http.StatusForbidden, "Administrator privileges required")
+			return
+		}
 		var req struct {
 			Username          string   `json:"username"`
 			Email             string   `json:"email"`
@@ -833,12 +987,15 @@ func (s *Server) handleUsersCollection(w http.ResponseWriter, r *http.Request) {
 			Role              string   `json:"role"`
 			GroupID           string   `json:"groupId"`
 			PreferredChannels []string `json:"preferredChannels"`
+			DeleteProtected   bool     `json:"deleteProtected"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
 			return
 		}
-		if strings.TrimSpace(req.Username) == "" || strings.TrimSpace(req.Email) == "" || len(req.Password) < 8 {
+		uname := strings.TrimSpace(req.Username)
+		email := strings.TrimSpace(req.Email)
+		if uname == "" || email == "" || len(req.Password) < 8 {
 			writeError(w, http.StatusBadRequest, "Username, email, and password (min 8 chars) are required")
 			return
 		}
@@ -847,37 +1004,69 @@ func (s *Server) handleUsersCollection(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "Password hashing failed")
 			return
 		}
+		now := time.Now().UTC().Format(time.RFC3339)
 		rawKey, prefix, masked, keyHash := generateAPIKey()
-		role := req.Role
-		if role == "" {
+		_, sendPrefix, sendMasked, sendHash := generateSendKey()
+		_, whkPrefix, whkMasked, whkHash := generateWebhookToken()
+		_, smtpPrefix, smtpMasked, smtpHash := generateSMTPPassword()
+
+		role := strings.TrimSpace(req.Role)
+		if role != "super_admin" && role != "admin" && role != "member" && role != "service" {
 			role = "member"
 		}
 		displayName := strings.TrimSpace(req.DisplayName)
 		if displayName == "" {
-			displayName = strings.TrimSpace(req.Username)
+			displayName = uname
 		}
 		s.mu.Lock()
+		for _, existing := range s.state.Users {
+			if strings.EqualFold(existing.Username, uname) || strings.EqualFold(existing.Email, email) {
+				s.mu.Unlock()
+				writeError(w, http.StatusConflict, "A user with this username or email already exists")
+				return
+			}
+		}
 		groupID := req.GroupID
 		if groupID == "" && len(s.state.Groups) > 0 {
 			groupID = s.state.Groups[0].ID
 		}
+		prefs := req.PreferredChannels
+		if prefs == nil {
+			prefs = []string{}
+		}
 		u := StoredUser{
-			ID:                "usr_" + randomHex(6),
-			Username:          strings.TrimSpace(req.Username),
-			Email:             strings.TrimSpace(req.Email),
-			DisplayName:       displayName,
-			PasswordHash:      string(hash),
-			Role:              role,
-			GroupID:           groupID,
-			PreferredChannels: req.PreferredChannels,
-			APIKeyPrefix:      prefix,
-			APIKeyMasked:      masked,
-			APIKeyHash:        keyHash,
-			Status:            "active",
-			OIDCProvider:      "local",
-			HasLocalPassword:  true,
-			OAuthIdentities:   []OAuthIdentity{},
-			CreatedAt:         time.Now().UTC().Format(time.RFC3339),
+			ID:                    "usr_" + randomHex(6),
+			Username:              uname,
+			Email:                 email,
+			DisplayName:           displayName,
+			PasswordHash:          string(hash),
+			Role:                  role,
+			GroupID:               groupID,
+			PreferredChannels:     prefs,
+			RoutingRules:          []NotificationRoutingRule{},
+			APIKeyPrefix:          prefix,
+			APIKeyMasked:          masked,
+			APIKeyHash:            keyHash,
+			APIKeyCreatedAt:       now,
+			SendKeyPrefix:         sendPrefix,
+			SendKeyMasked:         sendMasked,
+			SendKeyHash:           sendHash,
+			SendKeyCreatedAt:      now,
+			WebhookTokenPrefix:    whkPrefix,
+			WebhookTokenMasked:    whkMasked,
+			WebhookTokenHash:      whkHash,
+			WebhookTokenCreatedAt: now,
+			SMTPUsername:          uname,
+			SMTPPasswordPrefix:    smtpPrefix,
+			SMTPPasswordMasked:    smtpMasked,
+			SMTPPasswordHash:      smtpHash,
+			SMTPPasswordCreatedAt: now,
+			Status:                "active",
+			DeleteProtected:       req.DeleteProtected || role == "super_admin",
+			OIDCProvider:          "local",
+			HasLocalPassword:      true,
+			OAuthIdentities:       []OAuthIdentity{},
+			CreatedAt:             now,
 		}
 		s.state.Users = append(s.state.Users, u)
 		_ = s.saveStateLocked()
@@ -890,7 +1079,8 @@ func (s *Server) handleUsersCollection(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
@@ -899,6 +1089,10 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 	id := parts[0]
 
 	if len(parts) == 2 && parts[1] == "rotate-key" && r.Method == http.MethodPost {
+		if !isAdminUser(actor) && actor.ID != id {
+			writeError(w, http.StatusForbidden, "Administrator privileges required")
+			return
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for i := range s.state.Users {
@@ -907,6 +1101,7 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 				s.state.Users[i].APIKeyPrefix = prefix
 				s.state.Users[i].APIKeyMasked = masked
 				s.state.Users[i].APIKeyHash = keyHash
+				s.state.Users[i].APIKeyCreatedAt = time.Now().UTC().Format(time.RFC3339)
 				_ = s.saveStateLocked()
 				writeJSON(w, http.StatusOK, map[string]any{"user": s.userDTOLocked(s.state.Users[i]), "apiKey": rawKey})
 				return
@@ -917,6 +1112,10 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(parts) == 3 && parts[1] == "identities" && r.Method == http.MethodDelete {
+		if !isAdminUser(actor) && actor.ID != id {
+			writeError(w, http.StatusForbidden, "Administrator privileges required")
+			return
+		}
 		identID := parts[2]
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -943,34 +1142,135 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.Method == http.MethodPut {
+	if !isAdminUser(actor) {
+		writeError(w, http.StatusForbidden, "Administrator privileges required")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPut:
 		var req struct {
-			Status  string `json:"status"`
-			GroupID string `json:"groupId"`
+			DisplayName     *string `json:"displayName"`
+			Email           *string `json:"email"`
+			Role            *string `json:"role"`
+			GroupID         *string `json:"groupId"`
+			Status          *string `json:"status"`
+			DeleteProtected *bool   `json:"deleteProtected"`
+			Password        *string `json:"password"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+			return
+		}
+		var newPwHash string
+		if req.Password != nil && *req.Password != "" {
+			if len(*req.Password) < 8 {
+				writeError(w, http.StatusBadRequest, "New password must be at least 8 characters")
+				return
+			}
+			hashed, err := bcrypt.GenerateFromPassword([]byte(*req.Password), bcrypt.DefaultCost)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "Password hashing failed")
+				return
+			}
+			newPwHash = string(hashed)
+		}
+
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for i := range s.state.Users {
+			if s.state.Users[i].ID == id {
+				u := &s.state.Users[i]
+				if req.Email != nil && strings.TrimSpace(*req.Email) != "" {
+					nextEmail := strings.TrimSpace(*req.Email)
+					for _, other := range s.state.Users {
+						if other.ID != id && strings.EqualFold(other.Email, nextEmail) {
+							writeError(w, http.StatusConflict, "Email is already in use by another user")
+							return
+						}
+					}
+					u.Email = nextEmail
+				}
+				if req.DisplayName != nil && strings.TrimSpace(*req.DisplayName) != "" {
+					u.DisplayName = strings.TrimSpace(*req.DisplayName)
+				}
+				if req.Role != nil {
+					nextRole := strings.TrimSpace(*req.Role)
+					if nextRole == "super_admin" || nextRole == "admin" || nextRole == "member" || nextRole == "service" {
+						if u.ID == actor.ID && nextRole != u.Role {
+							writeError(w, http.StatusBadRequest, "Cannot change your own role")
+							return
+						}
+						u.Role = nextRole
+					}
+				}
+				if req.GroupID != nil && strings.TrimSpace(*req.GroupID) != "" {
+					u.GroupID = strings.TrimSpace(*req.GroupID)
+				}
+				if req.Status != nil && (*req.Status == "active" || *req.Status == "locked") {
+					if u.ID == actor.ID && *req.Status == "locked" {
+						writeError(w, http.StatusBadRequest, "Cannot lock your own account")
+						return
+					}
+					u.Status = *req.Status
+				}
+				if req.DeleteProtected != nil {
+					u.DeleteProtected = *req.DeleteProtected
+				}
+				if newPwHash != "" {
+					u.PasswordHash = newPwHash
+					u.HasLocalPassword = true
+				}
+				_ = s.saveStateLocked()
+				writeJSON(w, http.StatusOK, map[string]any{"user": s.userDTOLocked(*u)})
+				return
+			}
+		}
+		writeError(w, http.StatusNotFound, "User not found")
+		return
+
+	case http.MethodDelete:
+		if id == actor.ID {
+			writeError(w, http.StatusBadRequest, "Cannot delete your own active account")
 			return
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for i := range s.state.Users {
 			if s.state.Users[i].ID == id {
-				if req.Status == "active" || req.Status == "locked" {
-					s.state.Users[i].Status = req.Status
+				u := s.state.Users[i]
+				if u.Role == "super_admin" {
+					writeError(w, http.StatusBadRequest, "Cannot delete a super administrator account")
+					return
 				}
-				if req.GroupID != "" {
-					s.state.Users[i].GroupID = req.GroupID
+				if u.DeleteProtected {
+					writeError(w, http.StatusBadRequest, "User is delete-protected. Disable delete protection first.")
+					return
 				}
+				s.state.Users = append(s.state.Users[:i], s.state.Users[i+1:]...)
+				for tok, sess := range s.sessions {
+					if sess.UserID == id {
+						delete(s.sessions, tok)
+					}
+				}
+				nextSubs := make([]StoredWebPushSubscription, 0, len(s.state.WebPushSubscriptions))
+				for _, sub := range s.state.WebPushSubscriptions {
+					if sub.UserID != id {
+						nextSubs = append(nextSubs, sub)
+					}
+				}
+				s.state.WebPushSubscriptions = nextSubs
 				_ = s.saveStateLocked()
-				writeJSON(w, http.StatusOK, map[string]any{"user": s.userDTOLocked(s.state.Users[i])})
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 				return
 			}
 		}
 		writeError(w, http.StatusNotFound, "User not found")
 		return
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
-	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 }
 
 func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
@@ -1158,6 +1458,7 @@ func (s *Server) handleNotifyDispatch(w http.ResponseWriter, r *http.Request) {
 		Recipient string   `json:"recipient"`
 		Channels  []string `json:"channels"`
 		Source    string   `json:"source"`
+		SourceTag string   `json:"sourceTag"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -1167,19 +1468,23 @@ func (s *Server) handleNotifyDispatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Both title and content are required")
 		return
 	}
-	source := req.Source
+	source := strings.TrimSpace(req.Source)
 	if source == "" {
 		source = "api"
 	}
-	priority := req.Priority
+	priority := strings.TrimSpace(req.Priority)
 	if priority == "" {
 		priority = "normal"
 	}
-	s.dispatchForActor(w, r, actor, source, strings.TrimSpace(req.Title), strings.TrimSpace(req.Content), priority, strings.TrimSpace(req.Recipient), req.Channels)
+	s.dispatchForActorEx(w, r, actor, source, source, strings.TrimSpace(req.Title), strings.TrimSpace(req.Content), priority, strings.TrimSpace(req.Recipient), strings.TrimSpace(req.SourceTag), req.Channels)
 }
 
 func (s *Server) dispatchForActor(w http.ResponseWriter, r *http.Request, actor StoredUser, source, title, content, priority, recipient string, targets []string) {
-	anyOK, reqID, logs, errMsg := s.executeDispatchForActor(r.Context(), actor, source, title, content, priority, recipient, targets)
+	s.dispatchForActorEx(w, r, actor, source, source, title, content, priority, recipient, "", targets)
+}
+
+func (s *Server) dispatchForActorEx(w http.ResponseWriter, r *http.Request, actor StoredUser, logSource, ruleSource, title, content, priority, recipient, sourceTag string, targets []string) {
+	anyOK, reqID, logs, errMsg := s.executeDispatchForActorEx(r.Context(), actor, logSource, ruleSource, title, content, priority, recipient, sourceTag, targets)
 	status := http.StatusOK
 	if !anyOK {
 		status = http.StatusUnprocessableEntity
@@ -1196,6 +1501,10 @@ func (s *Server) dispatchForActor(w http.ResponseWriter, r *http.Request, actor 
 }
 
 func (s *Server) executeDispatchForActor(ctx context.Context, actor StoredUser, source, title, content, priority, recipient string, requestedTargets []string) (bool, string, []DeliveryLog, string) {
+	return s.executeDispatchForActorEx(ctx, actor, source, source, title, content, priority, recipient, "", requestedTargets)
+}
+
+func (s *Server) executeDispatchForActorEx(ctx context.Context, actor StoredUser, logSource, ruleSource, title, content, priority, recipient, sourceTag string, requestedTargets []string) (bool, string, []DeliveryLog, string) {
 	s.mu.RLock()
 	relays := append([]StoredSMTPRelay(nil), s.state.Relays...)
 	channels := append([]StoredChannel(nil), s.state.Channels...)
@@ -1222,7 +1531,7 @@ func (s *Server) executeDispatchForActor(ctx context.Context, actor StoredUser, 
 	s.mu.RUnlock()
 
 	isAllowedType := func(chType string) bool {
-		return len(allowedSet) == 0 || allowedSet[chType]
+		return len(allowedSet) == 0 || allowedSet[chType] || chType == "webpush"
 	}
 
 	hasDisabledWebPushChannel := false
@@ -1244,44 +1553,44 @@ func (s *Server) executeDispatchForActor(ctx context.Context, actor StoredUser, 
 		targets = append(targets, t)
 	}
 
+	var matchedRuleNames []string
+
 	if len(requestedTargets) > 0 {
 		for _, rt := range requestedTargets {
 			addTarget(rt)
 		}
 	} else {
-		// 1. Resolve user's explicit preferred channels, skipping stale unconfigured SMTP
-		for _, pref := range actor.PreferredChannels {
-			p := strings.TrimSpace(pref)
-			if p == "" {
+		// 1. Evaluate user multi-rule notification routing engine first
+		enabledAllowedIDs := make([]string, 0, len(channels))
+		for _, ch := range channels {
+			if !ch.Enabled || !isAllowedType(ch.Type) {
 				continue
 			}
-			if p == "smtp" {
-				if hasEnabledSMTP && isAllowedType("smtp") {
-					addTarget("smtp")
-				}
+			if ch.Type == "smtp" && !hasEnabledSMTP {
 				continue
 			}
-			if p == "webpush" {
-				if !hasDisabledWebPushChannel && isAllowedType("webpush") {
-					addTarget("webpush")
-				}
-				continue
-			}
-			for _, ch := range channels {
-				if !ch.Enabled || !isAllowedType(ch.Type) {
-					continue
-				}
-				if ch.ID == p || ch.Type == p {
-					if ch.Type == "smtp" && !hasEnabledSMTP {
-						continue
-					}
-					addTarget(ch.ID)
-					break
+			enabledAllowedIDs = append(enabledAllowedIDs, ch.ID)
+		}
+
+		if len(actor.RoutingRules) > 0 && len(enabledAllowedIDs) > 0 {
+			ruleTargets, matchedNames, usedFallback := evaluateRoutingRules(
+				actor.RoutingRules,
+				ruleSource,
+				title,
+				content,
+				priority,
+				sourceTag,
+				enabledAllowedIDs,
+			)
+			if !usedFallback && len(ruleTargets) > 0 {
+				matchedRuleNames = matchedNames
+				for _, rt := range ruleTargets {
+					addTarget(rt)
 				}
 			}
 		}
 
-		// 2. Fallback: route to all enabled allowed channels (skipping unconfigured SMTP & unsubscribed Web Push)
+		// 2. Fallback: when no rule matches (or no rules configured), deliver to ALL enabled allowed channels
 		if len(targets) == 0 {
 			for _, ch := range channels {
 				if !ch.Enabled || !isAllowedType(ch.Type) {
@@ -1373,7 +1682,9 @@ func (s *Server) executeDispatchForActor(ctx context.Context, actor StoredUser, 
 		entry := DeliveryLog{
 			ID:                "log_" + randomHex(6),
 			RequestID:         reqID,
-			Source:            source,
+			Source:            logSource,
+			SourceTag:         sourceTag,
+			MatchedRuleNames:  matchedRuleNames,
 			UserID:            actor.ID,
 			Username:          actor.Username,
 			GroupID:           actor.GroupID,
@@ -1407,7 +1718,7 @@ func (s *Server) executeDispatchForActor(ctx context.Context, actor StoredUser, 
 				})
 				errDetails = append(errDetails, fmt.Sprintf("%s: %s", entry.ChannelName, detail))
 			} else {
-				deliveredCount, attempts := s.dispatchWebPushToUser(ctx, actor.ID, title, content, priority, reqID)
+				deliveredCount, attempts := s.dispatchWebPushToUser(ctx, actor.ID, title, content, priority, reqID, logSource)
 				entry.Attempts = attempts
 				if entry.Recipient == "" {
 					entry.Recipient = fmt.Sprintf("%d/%d Web Push device(s)", deliveredCount, len(attempts))
@@ -1460,6 +1771,7 @@ func (s *Server) executeDispatchForActor(ctx context.Context, actor StoredUser, 
 					Username:            rel.Username,
 					Password:            rel.Password,
 					FromAddress:         rel.FromAddress,
+					FromName:            rel.FromName,
 					TLSMode:             rel.TLSMode,
 					Priority:            rel.Priority,
 					Weight:              rel.Weight,
@@ -1625,6 +1937,21 @@ func (s *Server) executeDispatchForActor(ctx context.Context, actor StoredUser, 
 				s.state.Relays[i].UsedToday++
 				s.state.Relays[i].UsedThisMonth++
 				s.state.Relays[i].LastUsedAt = now
+				break
+			}
+		}
+	}
+	deliveredDelta := 0
+	for _, l := range logs {
+		if l.Status == "delivered" {
+			deliveredDelta++
+		}
+	}
+	if deliveredDelta > 0 && actor.GroupID != "" {
+		for i := range s.state.Groups {
+			if s.state.Groups[i].ID == actor.GroupID {
+				s.state.Groups[i].UsedToday += deliveredDelta
+				s.state.Groups[i].UsedThisMonth += deliveredDelta
 				break
 			}
 		}

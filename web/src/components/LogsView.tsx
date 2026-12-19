@@ -12,7 +12,9 @@ export function LogsView({ locale, logs }: LogsViewProps) {
   const t = getDict(locale);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'delivered' | 'failed'>('all');
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'sendkey' | 'smtp_inbound' | 'api' | 'mcp' | 'system_alert'>('all');
+  const [sourceFilter, setSourceFilter] = useState<
+    'all' | 'sendkey' | 'webhook' | 'smtp_inbound' | 'api' | 'mcp' | 'test' | 'system_alert'
+  >('all');
   const [expandedId, setExpandedId] = useState<string | null>(logs[0]?.id || null);
 
   const filtered = logs.filter((log) => {
@@ -24,6 +26,7 @@ export function LogsView({ locale, logs }: LogsViewProps) {
         log.title.toLowerCase().includes(q) ||
         log.recipient.toLowerCase().includes(q) ||
         log.requestId.toLowerCase().includes(q) ||
+        (log.sourceTag?.toLowerCase().includes(q) ?? false) ||
         (log.smtpRelayUsed?.toLowerCase().includes(q) ?? false)
       );
     }
@@ -72,7 +75,7 @@ export function LogsView({ locale, logs }: LogsViewProps) {
           </div>
 
           <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
-            {(['all', 'sendkey', 'smtp_inbound', 'api', 'mcp', 'system_alert'] as const).map((src) => (
+            {(['all', 'sendkey', 'webhook', 'smtp_inbound', 'api', 'mcp', 'test', 'system_alert'] as const).map((src) => (
               <button
                 key={src}
                 type="button"
@@ -137,11 +140,21 @@ export function LogsView({ locale, logs }: LogsViewProps) {
                           second: '2-digit',
                         })}
                       </td>
-                      <td className="px-3 py-3 font-mono uppercase text-slate-600 dark:text-slate-400">{log.source}</td>
+                      <td className="px-3 py-3 font-mono uppercase text-slate-600 dark:text-slate-400">
+                        <div>{log.source}</div>
+                        {log.sourceTag && (
+                          <div className="text-[10px] normal-case text-slate-400">{log.sourceTag}</div>
+                        )}
+                      </td>
                       <td className="px-4 py-3">
                         <div className="font-semibold text-slate-900 dark:text-slate-100">{log.title}</div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">
                           {log.recipient} · {log.groupName} · <span className="font-mono">{log.requestId}</span>
+                          {log.matchedRuleNames && log.matchedRuleNames.length > 0 && (
+                            <span className="ml-1.5 text-blue-600 dark:text-blue-400">
+                              · 规则: {log.matchedRuleNames.join(', ')}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-3 text-slate-700 dark:text-slate-300">

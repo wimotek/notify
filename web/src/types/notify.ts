@@ -68,6 +68,7 @@ export interface SmtpRelay {
   consecutiveFailures: number;
   lastError?: string;
   lastUsedAt?: string;
+  simulatedFailure?: boolean; // Only settable in SIM mode for failover testing
 }
 
 export interface SmtpInboundConfig {
@@ -110,7 +111,36 @@ export interface RelayIncidentAlert {
   createdAt: string;
 }
 
-export type SmtpQueueStatus = 'queued' | 'processing' | 'delivered' | 'retrying' | 'dead_letter';
+export type SmtpQueueStatus =
+  | 'queued'
+  | 'processing'
+  | 'paused'
+  | 'delivered'
+  | 'retrying'
+  | 'dead_letter';
+
+export type NotificationPriority = 'low' | 'normal' | 'high' | 'critical';
+
+export type RoutingMatchSource =
+  | 'any'
+  | 'sendkey'
+  | 'webhook'
+  | 'smtp_inbound'
+  | 'api'
+  | 'mcp'
+  | 'test';
+
+export interface NotificationRoutingRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  matchKeywords: string[];
+  matchSources: RoutingMatchSource[];
+  matchSourceTag?: string;
+  matchPriorities?: NotificationPriority[];
+  targetChannelIds: string[];
+  stopOnMatch?: boolean;
+}
 
 export interface SmtpQueueItem {
   id: string;
@@ -157,6 +187,7 @@ export interface UserGroup {
   usedThisMonth: number;
   rateLimitPerMin: number;
   allowedChannels: ChannelType[];
+  locked?: boolean;
   memberCount?: number;
   createdAt: string;
 }
@@ -197,7 +228,8 @@ export interface UserAccount {
   role: UserRole;
   groupId: string;
   groupName?: string;
-  preferredChannels: string[]; // Channel IDs
+  preferredChannels: string[]; // Channel IDs (legacy)
+  routingRules?: NotificationRoutingRule[];
   personalChannelTargets?: Record<string, string>; // Per-channel personal receiver override (email/chatId/webhook)
   apiKeyPrefix: string;
   apiKeyMasked: string;
@@ -207,6 +239,11 @@ export interface UserAccount {
   sendKeyMasked?: string;
   sendKeyCreatedAt?: string;
   sendKeyExpiresAt?: string | null;
+  webhookTokenPrefix?: string;
+  webhookTokenMasked?: string;
+  webhookTokenCreatedAt?: string;
+  webhookTokenExpiresAt?: string | null;
+  webhookSecretConfigured?: boolean;
   smtpUsername?: string;
   smtpPasswordPrefix?: string;
   smtpPasswordMasked?: string;
@@ -214,6 +251,7 @@ export interface UserAccount {
   smtpPasswordCreatedAt?: string;
   smtpPasswordExpiresAt?: string | null;
   status: 'active' | 'locked';
+  deleteProtected?: boolean;
   oidcProvider?: 'local' | 'wimotek' | 'github' | 'google' | 'wecom';
   hasLocalPassword: boolean;
   oauthIdentities: OAuthIdentity[];
@@ -233,14 +271,16 @@ export interface DeliveryAttempt {
 export interface DeliveryLog {
   id: string;
   requestId: string;
-  source: 'api' | 'sendkey' | 'smtp_inbound' | 'mcp' | 'console' | 'test' | 'system_alert';
+  source: 'api' | 'sendkey' | 'webhook' | 'smtp_inbound' | 'mcp' | 'console' | 'test' | 'system_alert';
+  sourceTag?: string;
+  matchedRuleNames?: string[];
   userId: string;
   username: string;
   groupId: string;
   groupName: string;
   title: string;
   content: string;
-  priority: 'low' | 'normal' | 'high' | 'critical';
+  priority: NotificationPriority;
   recipient: string;
   channelsRequested: ChannelType[];
   channelUsed: ChannelType;
@@ -291,6 +331,7 @@ export interface SystemConfig {
   smtpStrategy: SmtpRoutingStrategy;
   smtpInbound: SmtpInboundConfig;
   relayAlertPolicy: RelayAlertPolicy;
+  simMode: boolean;
 }
 
 export interface DashboardSummary {
@@ -328,10 +369,29 @@ export interface VapidPublicInfo {
   configured: boolean;
 }
 
+export interface PersonalPortalStats {
+  sentToday: number;
+  sentTotal: number;
+  successRate: number;
+  configuredChannelsCount: number;
+  enabledChannelsCount: number;
+  activeRoutingRulesCount: number;
+  totalRoutingRulesCount: number;
+  webPushDeviceCount: number;
+}
+
 export interface UserPortalPayload {
   user: UserAccount;
   group: UserGroup;
   allowedChannels: NotificationChannel[];
+  routingRules: NotificationRoutingRule[];
+  personalStats: PersonalPortalStats;
+  webhookInbound: {
+    tokenMasked: string;
+    tokenCreatedAt?: string;
+    tokenExpiresAt?: string | null;
+    secretConfigured: boolean;
+  };
   smtpInbound: {
     enabled: boolean;
     host: string;
