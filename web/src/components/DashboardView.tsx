@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, CheckCircle2, Send, XCircle } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Send, Store, Workflow, XCircle } from 'lucide-react';
 import type { DashboardSummary, Locale, SmtpRelay } from '../types/notify';
 import { getChannelLabel, getDict } from '../lib/i18n';
 
@@ -92,6 +92,52 @@ export function DashboardView({
           <div className="mt-1 font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
             {summary.dailySmtpUsed.toLocaleString()} / {summary.dailySmtpCapacity.toLocaleString()} {t.dashboard.kpiSubToday}
           </div>
+        </div>
+      </section>
+
+      {/* IFTTT Automation Foundation Quick Strip */}
+      <section className="flex flex-col justify-between gap-3 rounded-lg border border-slate-200 bg-white px-5 py-3.5 sm:flex-row sm:items-center dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+            <Workflow className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+            {locale === 'en-US' ? 'Applets & Services' : '应用编排'}
+          </span>
+          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+          <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
+            {locale === 'en-US'
+              ? `${summary.activeApplets ?? 0} Active Applets`
+              : `${summary.activeApplets ?? 0} 个运行中应用`}
+          </span>
+          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+          <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
+            {locale === 'en-US'
+              ? `${summary.totalServices ?? 0} Registered Services`
+              : `${summary.totalServices ?? 0} 个标准服务`}
+          </span>
+          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+          <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
+            {locale === 'en-US'
+              ? `${summary.appletRunsToday ?? 0} runs today`
+              : `今日执行 ${summary.appletRunsToday ?? 0} 次`}
+          </span>
+        </div>
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigate('services')}
+            className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-blue-600 whitespace-nowrap dark:text-slate-300 dark:hover:text-blue-400"
+          >
+            <Store className="h-3.5 w-3.5" aria-hidden="true" />
+            {t.nav.services}
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('applets')}
+            className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:text-blue-700 whitespace-nowrap dark:text-blue-400"
+          >
+            {t.nav.applets}
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
         </div>
       </section>
 

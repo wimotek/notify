@@ -294,10 +294,11 @@ type UserGroup struct {
 	UsedToday       int      `json:"usedToday"`
 	UsedThisMonth   int      `json:"usedThisMonth"`
 	RateLimitPerMin int      `json:"rateLimitPerMin"`
-	AllowedChannels []string `json:"allowedChannels"`
-	MemberCount     int      `json:"memberCount,omitempty"`
-	Locked          bool     `json:"locked,omitempty"`
-	CreatedAt       string   `json:"createdAt"`
+	AllowedChannels []string               `json:"allowedChannels"`
+	AppQuota        *GroupApplicationQuota `json:"appQuota,omitempty"`
+	MemberCount     int                    `json:"memberCount,omitempty"`
+	Locked          bool                   `json:"locked,omitempty"`
+	CreatedAt       string                 `json:"createdAt"`
 }
 
 type StoredChannel struct {
@@ -464,6 +465,9 @@ type DashboardSummary struct {
 	HourlySeries        []HourlyPoint     `json:"hourlySeries"`
 	ChannelBreakdown    []ChannelMixPoint `json:"channelBreakdown"`
 	RecentLogs          []DeliveryLog     `json:"recentLogs"`
+	ActiveApplets       int               `json:"activeApplets"`
+	TotalServices       int               `json:"totalServices"`
+	AppletRunsToday     int               `json:"appletRunsToday"`
 }
 
 type WorkspaceState struct {
@@ -476,6 +480,10 @@ type WorkspaceState struct {
 	RelayAlerts          []RelayIncidentAlert        `json:"relayAlerts"`
 	SMTPQueue            []SMTPQueueItem             `json:"smtpQueue"`
 	WebPushSubscriptions []StoredWebPushSubscription `json:"webPushSubscriptions"`
+	Services             []StoredService             `json:"services,omitempty"`
+	Applets              []AppletDefinition          `json:"applets,omitempty"`
+	Templates            []AppletTemplate            `json:"templates,omitempty"`
+	AppletRuns           []AppletRunRecord           `json:"appletRuns,omitempty"`
 }
 
 type sessionEntry struct {

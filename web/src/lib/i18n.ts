@@ -94,6 +94,8 @@ const dict = {
   'zh-CN': {
     nav: {
       portal: '我的推送中心',
+      applets: '应用编排',
+      services: '服务商店',
       dashboard: '概览仪表盘',
       channels: '通知渠道',
       smtp: 'SMTP 中继池',
@@ -330,6 +332,8 @@ const dict = {
   'en-US': {
     nav: {
       portal: 'My Push Portal',
+      applets: 'Applet Studio',
+      services: 'Service Store',
       dashboard: 'Overview',
       channels: 'Channels',
       smtp: 'SMTP Relay Pool',
@@ -566,6 +570,8 @@ const dict = {
   'ja-JP': {
     nav: {
       portal: 'マイ配信ポータル',
+      applets: 'アプリ連携',
+      services: 'サービスストア',
       dashboard: '概要',
       channels: '通知チャネル',
       smtp: 'SMTP リレー',

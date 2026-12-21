@@ -10,9 +10,11 @@ import {
   Send,
   Server,
   Settings,
+  Store,
   Sun,
   Terminal,
   Users,
+  Workflow,
   X,
 } from 'lucide-react';
 import type {
@@ -36,6 +38,7 @@ import type {
   UserGroup,
   UserPortalPayload,
 } from './types/notify';
+import type { AutomationOverviewPayload, ServiceDefinition } from './types/automation';
 import { getDict, LOCALE_LABELS } from './lib/i18n';
 import { dismissToastById, enqueueToast } from './lib/toastQueue';
 import { apiRequest, setAuthToken } from './lib/api';
@@ -51,9 +54,13 @@ import { UsersGroupsView } from './components/UsersGroupsView';
 import { PlaygroundView } from './components/PlaygroundView';
 import { LogsView } from './components/LogsView';
 import { SystemView } from './components/SystemView';
+import { ServiceStoreView } from './components/ServiceStoreView';
+import { AppletStudioView } from './components/AppletStudioView';
 
 type NavTab =
   | 'portal'
+  | 'applets'
+  | 'services'
   | 'dashboard'
   | 'channels'
   | 'smtp'
@@ -86,6 +93,8 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [portal, setPortal] = useState<UserPortalPayload | null>(null);
+  const [automation, setAutomation] = useState<AutomationOverviewPayload | null>(null);
+  const [preselectedService, setPreselectedService] = useState<ServiceDefinition | null>(null);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [smtpStrategy, setSmtpStrategy] = useState<SmtpRoutingStrategy>('failover');
@@ -161,6 +170,13 @@ export default function App() {
     } catch {
       // Continue loading admin endpoints even if portal endpoint returns an error
     }
+    try {
+      const autoRes = await apiRequest<AutomationOverviewPayload>('/api/automation/overview');
+      setAutomation(autoRes);
+    } catch {
+      // Allow workspace to render even if automation endpoint fails temporarily
+    }
+
     const isEffectiveAdmin = effectiveRole === 'super_admin' || effectiveRole === 'admin';
 
     if (!isEffectiveAdmin) {
@@ -286,6 +302,8 @@ export default function App() {
     setAuthToken(null);
     setCurrentUser(null);
     setPortal(null);
+    setAutomation(null);
+    setPreselectedService(null);
     setInitialPendingOAuth(null);
     setPublicView('landing');
     setActiveTab('dashboard');
@@ -379,6 +397,8 @@ export default function App() {
     ? [
         { id: 'dashboard', label: t.nav.dashboard, icon: LayoutDashboard },
         { id: 'portal', label: t.nav.portal, icon: Send },
+        { id: 'applets', label: t.nav.applets, icon: Workflow },
+        { id: 'services', label: t.nav.services, icon: Store },
         { id: 'channels', label: t.nav.channels, icon: Bell },
         { id: 'smtp', label: t.nav.smtp, icon: Server },
         { id: 'users', label: t.nav.users, icon: Users },
@@ -388,6 +408,8 @@ export default function App() {
       ]
     : [
         { id: 'portal', label: t.nav.portal, icon: Send },
+        { id: 'applets', label: t.nav.applets, icon: Workflow },
+        { id: 'services', label: t.nav.services, icon: Store },
         { id: 'playground', label: t.nav.playground, icon: Terminal },
         { id: 'logs', label: t.nav.logs, icon: FileText },
       ];
@@ -517,6 +539,33 @@ export default function App() {
         <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
           {activeTab === 'portal' && (
             <UserPortalView locale={locale} portal={portal} onRefresh={refreshWorkspace} onNotify={notify} />
+          )}
+          {activeTab === 'applets' && (
+            <AppletStudioView
+              locale={locale}
+              overview={automation}
+              currentUserId={currentUser.id}
+              isAdmin={isAdmin}
+              preselectedService={preselectedService}
+              onClearPreselectedService={() => setPreselectedService(null)}
+              onOpenServiceStore={() => setActiveTab('services')}
+              onRefresh={refreshWorkspace}
+              onNotify={notify}
+            />
+          )}
+          {activeTab === 'services' && (
+            <ServiceStoreView
+              locale={locale}
+              services={automation?.services || []}
+              currentUserId={currentUser.id}
+              isAdmin={isAdmin}
+              onRefresh={refreshWorkspace}
+              onUseServiceInApplet={(svc) => {
+                setPreselectedService(svc);
+                setActiveTab('applets');
+              }}
+              onNotify={notify}
+            />
           )}
           {activeTab === 'dashboard' && isAdmin && (
             <DashboardView

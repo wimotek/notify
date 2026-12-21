@@ -87,6 +87,17 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/system/backups", s.handleSystemBackup)
 	mux.HandleFunc("/api/system/test-redis", s.handleSystemTestRedis)
 
+	// IFTTT-Style Automation Foundation (Services, Templates, Applets & Quotas)
+	mux.HandleFunc("/api/automation/overview", s.handleAutomationOverview)
+	mux.HandleFunc("/api/services/validate", s.handleServicesValidate)
+	mux.HandleFunc("/api/services", s.handleServicesCollection)
+	mux.HandleFunc("/api/services/", s.handleServiceItem)
+	mux.HandleFunc("/api/templates", s.handleTemplatesCollection)
+	mux.HandleFunc("/api/templates/", s.handleTemplateItem)
+	mux.HandleFunc("/api/applets/from-recipe", s.handleAppletFromRecipe)
+	mux.HandleFunc("/api/applets", s.handleAppletsCollection)
+	mux.HandleFunc("/api/applets/", s.handleAppletItem)
+
 	// Dispatch API & MCP JSON-RPC 2.0
 	mux.HandleFunc("/api/v1/notify", s.handleNotifyDispatch)
 	mux.HandleFunc("/api/mcp", s.handleMCP)
@@ -187,6 +198,20 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	todayPrefix := now.Format("2006-01-02")
+	activeApplets := 0
+	for _, app := range s.state.Applets {
+		if app.Enabled {
+			activeApplets++
+		}
+	}
+	appletRunsToday := 0
+	for _, run := range s.state.AppletRuns {
+		if strings.HasPrefix(run.StartedAt, todayPrefix) {
+			appletRunsToday++
+		}
+	}
+
 	writeJSON(w, http.StatusOK, DashboardSummary{
 		TotalSent24h:        total,
 		SuccessRate:         rate,
@@ -202,6 +227,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		HourlySeries:        hourly,
 		ChannelBreakdown:    breakdown,
 		RecentLogs:          recent,
+		ActiveApplets:       activeApplets,
+		TotalServices:       len(s.state.Services),
+		AppletRunsToday:     appletRunsToday,
 	})
 }
 

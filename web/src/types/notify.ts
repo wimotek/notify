@@ -1,3 +1,5 @@
+import type { GroupApplicationQuota, SystemPresetBinding } from './automation';
+
 export type Locale = 'zh-CN' | 'en-US' | 'ja-JP';
 export type ThemeMode = 'light' | 'dark';
 
@@ -187,6 +189,7 @@ export interface UserGroup {
   usedThisMonth: number;
   rateLimitPerMin: number;
   allowedChannels: ChannelType[];
+  appQuota?: GroupApplicationQuota;
   locked?: boolean;
   memberCount?: number;
   createdAt: string;
@@ -349,6 +352,9 @@ export interface DashboardSummary {
   hourlySeries: Array<{ hour: string; delivered: number; failed: number }>;
   channelBreakdown: Array<{ type: ChannelType; count: number }>;
   recentLogs: DeliveryLog[];
+  activeApplets?: number;
+  totalServices?: number;
+  appletRunsToday?: number;
 }
 
 export interface WebPushSubscriptionRecord {

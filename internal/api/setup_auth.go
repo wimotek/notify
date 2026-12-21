@@ -212,7 +212,12 @@ func (s *Server) loadStateLocked() {
 			RelayAlerts:          []RelayIncidentAlert{},
 			SMTPQueue:            []SMTPQueueItem{},
 			WebPushSubscriptions: []StoredWebPushSubscription{},
+			Services:             []StoredService{},
+			Applets:              []AppletDefinition{},
+			Templates:            []AppletTemplate{},
+			AppletRuns:           []AppletRunRecord{},
 		}
+		s.ensureAutomationStateLocked()
 		return
 	}
 	var st WorkspaceState
@@ -244,8 +249,21 @@ func (s *Server) loadStateLocked() {
 		if st.WebPushSubscriptions == nil {
 			st.WebPushSubscriptions = []StoredWebPushSubscription{}
 		}
+		if st.Services == nil {
+			st.Services = []StoredService{}
+		}
+		if st.Applets == nil {
+			st.Applets = []AppletDefinition{}
+		}
+		if st.Templates == nil {
+			st.Templates = []AppletTemplate{}
+		}
+		if st.AppletRuns == nil {
+			st.AppletRuns = []AppletRunRecord{}
+		}
 		s.state = st
 	}
+	s.ensureAutomationStateLocked()
 }
 
 func (s *Server) scanBackupsLocked() {
