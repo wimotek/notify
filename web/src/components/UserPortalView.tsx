@@ -230,7 +230,12 @@ function OneTimeSecretBanner({
   );
 }
 
-export function UserPortalView({ locale, portal, onRefresh, onNotify }: UserPortalViewProps) {
+export function UserPortalView({
+  locale,
+  portal,
+  onRefresh,
+  onNotify,
+}: UserPortalViewProps) {
   const t = getDict(locale);
   const isEn = locale === 'en-US';
 

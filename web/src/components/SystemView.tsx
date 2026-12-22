@@ -1,8 +1,21 @@
-import React, { useEffect, useState } from 'react';
-import { Copy, Database, HardDrive, KeyRound, ShieldCheck } from 'lucide-react';
-import type { BackupRecord, Locale, SystemConfig, ToastType } from '../types/notify';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Copy,
+  Database,
+  ExternalLink,
+  HardDrive,
+  KeyRound,
+  Link2,
+  Power,
+  ShieldCheck,
+  XCircle,
+} from 'lucide-react';
+import type { BackupRecord, Locale, OAuthTestResult, SystemConfig, ToastType } from '../types/notify';
 import { getDict } from '../lib/i18n';
 import { apiRequest } from '../lib/api';
+import { openCenteredOAuthPopup } from '../lib/oauthPopup';
 
 interface SystemViewProps {
   locale: Locale;
@@ -30,7 +43,7 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
   const [retentionDays, setRetentionDays] = useState(String(system.backupRetentionDays ?? 14));
   const [intervalHours, setIntervalHours] = useState(String(system.backupIntervalHours ?? 24));
 
-  // Strictly the 4 wimotek/OAuth parameters + allowNewUserRegistration switch
+  // Strictly the 4 wimotek/OAuth parameters + registration switch + staged verification/activation
   const [oauthIssuer, setOauthIssuer] = useState(system.oauth?.issuer || 'https://auth.wimotek.com');
   const [oauthClientId, setOauthClientId] = useState(system.oauth?.clientId || 'wimotek_d56a6c9a7664');
   const [oauthClientSecret, setOauthClientSecret] = useState('');
@@ -38,10 +51,32 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
   const [allowNewUserRegistration, setAllowNewUserRegistration] = useState(
     system.oauth?.allowNewUserRegistration !== false
   );
+  const [lastTestResult, setLastTestResult] = useState<OAuthTestResult | undefined>(
+    system.oauth?.lastTestResult
+  );
+
+  // Cloudflare Turnstile login protection settings
+  const [tsEnabled, setTsEnabled] = useState(Boolean(system.turnstile?.enabled));
+  const [tsSiteKey, setTsSiteKey] = useState(system.turnstile?.siteKey || '');
+  const [tsSecretKey, setTsSecretKey] = useState('');
+  const [savingTurnstile, setSavingTurnstile] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [savingOAuth, setSavingOAuth] = useState(false);
+  const [testingOAuth, setTestingOAuth] = useState(false);
+  const [popupTestingOAuth, setPopupTestingOAuth] = useState(false);
+  const [togglingOAuthEnable, setTogglingOAuthEnable] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
+
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopPopupPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     setIssuerUrl(system.issuerUrl || '');
@@ -55,7 +90,53 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
     setOauthClientId(system.oauth?.clientId || 'wimotek_d56a6c9a7664');
     setOauthRedirectUri(system.oauth?.redirectUri || runtimeCallbackUrl);
     setAllowNewUserRegistration(system.oauth?.allowNewUserRegistration !== false);
+    setLastTestResult(system.oauth?.lastTestResult);
+    setTsEnabled(Boolean(system.turnstile?.enabled));
+    setTsSiteKey(system.turnstile?.siteKey || '');
   }, [system, runtimeCallbackUrl]);
+
+  // Listen for centered OAuth popup test completion message
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (popupRef.current && event.source && event.source !== popupRef.current) return;
+
+      if (event.data?.type === 'OAUTH_TEST_SUCCESS') {
+        stopPopupPolling();
+        popupRef.current = null;
+        setPopupTestingOAuth(false);
+        const email = event.data?.profile?.email;
+        onNotify(
+          'success',
+          isZh ? 'wimotek/OAuth 弹窗授权测试通过！现在可以正式启用。' : 'wimotek/OAuth popup test passed! Ready to enable.',
+          email ? `Verified identity: ${email}` : undefined
+        );
+        void onRefresh();
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopPopupPolling();
+        popupRef.current = null;
+        setPopupTestingOAuth(false);
+        const errMsg = typeof event.data?.error === 'string' ? event.data.error : 'Popup OAuth test failed';
+        onNotify('error', errMsg);
+        void onRefresh();
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      stopPopupPolling();
+    };
+  }, [isZh, onNotify, onRefresh, stopPopupPolling]);
+
+  const oauthConnectionDirty =
+    oauthIssuer.trim().replace(/\/+$/, '') !== (system.oauth?.issuer || '').trim().replace(/\/+$/, '') ||
+    oauthClientId.trim() !== (system.oauth?.clientId || '').trim() ||
+    oauthRedirectUri.trim() !== (system.oauth?.redirectUri || '').trim() ||
+    oauthClientSecret.trim() !== '';
+
+  const oauthVerified = Boolean(system.oauth?.verified) && !oauthConnectionDirty;
+  const oauthEnabled = Boolean(system.oauth?.enabled) && oauthVerified;
 
   const handleTestRedis = async () => {
     if (!redisAddr.trim()) {
@@ -112,29 +193,173 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
     }
   };
 
+  const buildOAuthDraftPayload = () => ({
+    issuer: oauthIssuer.trim(),
+    clientId: oauthClientId.trim(),
+    clientSecret: oauthClientSecret.trim() || undefined,
+    redirectUri: oauthRedirectUri.trim(),
+    allowNewUserRegistration,
+  });
+
   const handleSaveOAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingOAuth(true);
     try {
       await apiRequest('/api/system', {
         method: 'PUT',
-        body: {
-          oauth: {
-            issuer: oauthIssuer.trim(),
-            clientId: oauthClientId.trim(),
-            clientSecret: oauthClientSecret.trim() || undefined,
-            redirectUri: oauthRedirectUri.trim(),
-            allowNewUserRegistration,
-          },
-        },
+        body: { oauth: buildOAuthDraftPayload() },
       });
       setOauthClientSecret('');
-      onNotify('success', 'wimotek/OAuth Unified SSO settings saved');
+      onNotify(
+        'success',
+        isZh
+          ? 'wimotek/OAuth 配置已保存，请点击「Link 连通性测试」验证后再正式启用'
+          : 'wimotek/OAuth configuration saved. Run Link Test to verify before enabling.'
+      );
       await onRefresh();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to save OAuth settings');
     } finally {
       setSavingOAuth(false);
+    }
+  };
+
+  const handleRunOAuthLinkTest = async () => {
+    setTestingOAuth(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; result: OAuthTestResult; system: SystemConfig }>(
+        '/api/system/oauth/test',
+        {
+          method: 'POST',
+          body: { oauth: buildOAuthDraftPayload() },
+        }
+      );
+      setOauthClientSecret('');
+      setLastTestResult(res.result);
+      if (res.ok) {
+        onNotify(
+          'success',
+          isZh ? 'Link 连通性测试通过！现在可以点击「正式启用统一认证」。' : 'Link test passed! You can now officially enable Unified SSO.'
+        );
+      } else {
+        onNotify(
+          'error',
+          isZh ? 'Link 连通性测试未通过' : 'OAuth Link Test failed',
+          res.result.error
+        );
+      }
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Link test failed');
+    } finally {
+      setTestingOAuth(false);
+    }
+  };
+
+  const handlePopupTestOAuth = async () => {
+    // Open centered popup synchronously inside user click gesture
+    const popup = openCenteredOAuthPopup('wimotek_oauth_test_popup', 520, 680);
+    if (!popup) {
+      onNotify(
+        'warning',
+        isZh ? '弹窗被浏览器拦截，请允许弹出窗口后重试。' : 'Please allow popups to run the live OAuth popup test.'
+      );
+      return;
+    }
+
+    setPopupTestingOAuth(true);
+    try {
+      // Save any pending form edits first so popup uses exact current settings
+      if (oauthConnectionDirty) {
+        await apiRequest('/api/system', {
+          method: 'PUT',
+          body: { oauth: buildOAuthDraftPayload() },
+        });
+        setOauthClientSecret('');
+      }
+      const { url } = await apiRequest<{ url: string }>('/api/auth/url?mode=test');
+      if (popup.closed) {
+        setPopupTestingOAuth(false);
+        return;
+      }
+      popup.location.replace(url);
+      popupRef.current = popup;
+      stopPopupPolling();
+      pollTimerRef.current = window.setInterval(() => {
+        if (!popup.closed) return;
+        stopPopupPolling();
+        popupRef.current = null;
+        setPopupTestingOAuth(false);
+        void onRefresh();
+      }, 450);
+    } catch (err) {
+      try {
+        if (!popup.closed) popup.close();
+      } catch {
+        // ignore
+      }
+      setPopupTestingOAuth(false);
+      onNotify('error', err instanceof Error ? err.message : 'Failed to start OAuth popup test');
+    }
+  };
+
+  const handleToggleOAuthEnable = async (nextEnabled: boolean) => {
+    setTogglingOAuthEnable(true);
+    try {
+      await apiRequest('/api/system/oauth/enable', {
+        method: 'POST',
+        body: { enabled: nextEnabled },
+      });
+      onNotify(
+        nextEnabled ? 'success' : 'info',
+        nextEnabled
+          ? isZh
+            ? 'wimotek/OAuth 已正式启用，登录页现已开放统一认证入口'
+            : 'wimotek/OAuth officially enabled on the login page'
+          : isZh
+            ? 'wimotek/OAuth 已停用'
+            : 'wimotek/OAuth disabled'
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to update OAuth activation state');
+    } finally {
+      setTogglingOAuthEnable(false);
+    }
+  };
+
+  const handleSaveTurnstile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (tsEnabled && !tsSiteKey.trim()) {
+      onNotify('warning', isZh ? '启用 Turnstile 前请填写 Site Key' : 'Please enter a Turnstile Site Key before enabling');
+      return;
+    }
+    if (tsEnabled && !system.turnstile?.hasSecretKey && !tsSecretKey.trim()) {
+      onNotify('warning', isZh ? '启用 Turnstile 前请填写 Secret Key' : 'Please enter a Turnstile Secret Key before enabling');
+      return;
+    }
+    setSavingTurnstile(true);
+    try {
+      await apiRequest('/api/system', {
+        method: 'PUT',
+        body: {
+          turnstile: {
+            enabled: tsEnabled,
+            siteKey: tsSiteKey.trim(),
+            secretKey: tsSecretKey.trim() || undefined,
+          },
+        },
+      });
+      setTsSecretKey('');
+      onNotify(
+        'success',
+        isZh ? 'Cloudflare Turnstile 防刷配置已保存' : 'Cloudflare Turnstile settings saved'
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to save Turnstile settings');
+    } finally {
+      setSavingTurnstile(false);
     }
   };
 
@@ -205,18 +430,40 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
         </div>
       </div>
 
-      {/* wimotek/OAuth Unified SSO Configuration — strictly 4 parameters + registration switch */}
+      {/* wimotek/OAuth Unified SSO Configuration — Staged Configure -> Link Test -> Enable */}
       <form
         onSubmit={handleSaveOAuth}
         className="space-y-4 rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
       >
-        <div className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.system.oauthSection}</h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.system.oauthSection}</h2>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs font-semibold">
+            {oauthEnabled ? (
+              <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                {t.system.oauthStatusEnabled}
+              </span>
+            ) : oauthVerified ? (
+              <span className="inline-flex items-center gap-1.5 text-blue-700 dark:text-blue-400">
+                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                {t.system.oauthStatusVerified}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
+                <AlertCircle className="h-4 w-4" aria-hidden="true" />
+                {t.system.oauthStatusUnverified}
+              </span>
+            )}
+          </div>
         </div>
-        <p className="text-xs text-slate-500 dark:text-slate-400">
-          Auto-discovers authorization, token, userinfo, JWKS, and end-session endpoints via{' '}
-          <code className="font-mono">{oauthIssuer.replace(/\/+$/, '')}/.well-known/openid-configuration</code>.
+
+        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          {t.system.oauthMustTestHint}{' '}
+          <span className="font-mono">{oauthIssuer.replace(/\/+$/, '')}/.well-known/openid-configuration</span>
         </p>
 
         <div>
@@ -274,7 +521,7 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
               type="url"
               value={oauthRedirectUri}
               onChange={(e) => setOauthRedirectUri(e.target.value)}
-              placeholder="https://us2.wimotek.com/auth/callback"
+              placeholder={runtimeCallbackUrl || 'https://us2.wimotek.com/auth/callback'}
               className={`${inputBase} font-mono`}
             />
             {runtimeCallbackUrl && oauthRedirectUri !== runtimeCallbackUrl && (
@@ -298,6 +545,12 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
               {t.common.copy}
             </button>
           </div>
+          {runtimeCallbackUrl && (
+            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              {isZh ? '当前站点回调地址：' : 'Current runtime callback URI: '}
+              <code className="font-mono text-slate-700 dark:text-slate-300">{runtimeCallbackUrl}</code>
+            </p>
+          )}
         </div>
 
         <div className="border-t border-slate-100 pt-4 dark:border-slate-800">
@@ -317,13 +570,192 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
           </label>
         </div>
 
-        <div className="pt-1">
+        {/* Staged Action Bar: 1. Save Draft -> 2. Link Test / Popup Test -> 3. Enable Officially */}
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-slate-100 pt-4 dark:border-slate-800">
           <button
             type="submit"
             disabled={savingOAuth}
-            className="rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
+            className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
           >
             {savingOAuth ? t.common.loading : t.common.save}
+          </button>
+
+          <button
+            type="button"
+            disabled={testingOAuth}
+            onClick={handleRunOAuthLinkTest}
+            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
+          >
+            <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+            {testingOAuth ? t.common.loading : t.system.oauthTestLink}
+          </button>
+
+          <button
+            type="button"
+            disabled={popupTestingOAuth}
+            onClick={handlePopupTestOAuth}
+            className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50/80 px-3.5 py-2 text-xs font-semibold text-blue-700 transition-colors hover:bg-blue-100/80 disabled:opacity-60 whitespace-nowrap dark:border-blue-900/70 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-950"
+          >
+            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+            {popupTestingOAuth ? t.common.loading : t.system.oauthPopupTest}
+          </button>
+
+          {oauthEnabled ? (
+            <button
+              type="button"
+              disabled={togglingOAuthEnable}
+              onClick={() => handleToggleOAuthEnable(false)}
+              className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-100 disabled:opacity-60 whitespace-nowrap dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
+            >
+              <Power className="h-3.5 w-3.5" aria-hidden="true" />
+              {togglingOAuthEnable ? t.common.loading : t.system.oauthDisableBtn}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!oauthVerified || togglingOAuthEnable}
+              onClick={() => handleToggleOAuthEnable(true)}
+              title={!oauthVerified ? t.system.oauthMustTestHint : t.system.oauthEnableBtn}
+              className={`ml-auto inline-flex items-center gap-1.5 rounded-md px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                oauthVerified
+                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                  : 'cursor-not-allowed border border-slate-200 bg-slate-100 text-slate-400 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-500'
+              }`}
+            >
+              <Power className="h-3.5 w-3.5" aria-hidden="true" />
+              {togglingOAuthEnable ? t.common.loading : t.system.oauthEnableBtn}
+            </button>
+          )}
+        </div>
+
+        {/* Live Link Test Diagnostic Output */}
+        {lastTestResult && !oauthConnectionDirty && (
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span
+                className={`inline-flex items-center gap-1.5 font-semibold ${
+                  lastTestResult.ok
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-rose-700 dark:text-rose-400'
+                }`}
+              >
+                {lastTestResult.ok ? (
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <XCircle className="h-4 w-4" aria-hidden="true" />
+                )}
+                {lastTestResult.ok
+                  ? isZh
+                    ? 'Link 连通性验证通过'
+                    : 'OAuth Link Verification Passed'
+                  : isZh
+                    ? 'Link 连通性验证失败'
+                    : 'OAuth Link Verification Failed'}
+              </span>
+              <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                {lastTestResult.latencyMs !== undefined ? `${lastTestResult.latencyMs}ms · ` : ''}
+                {new Date(lastTestResult.testedAt).toLocaleString()}
+              </span>
+            </div>
+
+            <div className="mt-3 divide-y divide-slate-200/80 dark:divide-slate-800">
+              {lastTestResult.checks.map((chk) => (
+                <div key={chk.name} className="flex items-start gap-2.5 py-2 first:pt-0 last:pb-0 text-xs">
+                  {chk.ok ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">{chk.name}</span>
+                    <span className="mx-1.5 text-slate-400">·</span>
+                    <span className="break-all font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                      {chk.detail}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </form>
+
+      {/* Cloudflare Turnstile Anti-Bot Protection for Login Page */}
+      <form
+        onSubmit={handleSaveTurnstile}
+        className="space-y-4 rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.system.turnstileSection}</h2>
+          </div>
+          <span
+            className={`text-xs font-semibold ${
+              system.turnstile?.enabled && system.turnstile?.siteKey && system.turnstile?.hasSecretKey
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            {system.turnstile?.enabled && system.turnstile?.siteKey && system.turnstile?.hasSecretKey
+              ? t.common.enabled
+              : t.common.disabled}
+          </span>
+        </div>
+
+        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          {t.system.turnstileHint}
+        </p>
+
+        <label className="flex cursor-pointer items-center gap-2.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+          <input
+            id="ts-enabled"
+            type="checkbox"
+            checked={tsEnabled}
+            onChange={(e) => setTsEnabled(e.target.checked)}
+            className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+          />
+          <span>{t.system.turnstileEnable}</span>
+        </label>
+
+        <div>
+          <label htmlFor="ts-site-key" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            TURNSTILE_SITE_KEY
+          </label>
+          <input
+            id="ts-site-key"
+            type="text"
+            value={tsSiteKey}
+            onChange={(e) => setTsSiteKey(e.target.value)}
+            placeholder="0x4AAAAAAA..."
+            className={`${inputBase} font-mono`}
+          />
+        </div>
+
+        <div>
+          <label htmlFor="ts-secret-key" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            TURNSTILE_SECRET_KEY{' '}
+            <span className="font-normal text-slate-500 dark:text-slate-400">
+              ({system.turnstile?.hasSecretKey ? 'Configured on server — leave blank to keep' : 'Server-only secret'})
+            </span>
+          </label>
+          <input
+            id="ts-secret-key"
+            type="password"
+            value={tsSecretKey}
+            onChange={(e) => setTsSecretKey(e.target.value)}
+            placeholder={system.turnstile?.hasSecretKey ? '••••••••••••••••' : '0x4AAAAAAA...'}
+            className={`${inputBase} font-mono`}
+          />
+        </div>
+
+        <div className="pt-1">
+          <button
+            type="submit"
+            disabled={savingTurnstile}
+            className="rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
+          >
+            {savingTurnstile ? t.common.loading : t.common.save}
           </button>
         </div>
       </form>

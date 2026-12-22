@@ -1,5 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, KeyRound, Link2, ShieldCheck, UserPlus, X } from 'lucide-react';
+import {
+  Activity,
+  AlertCircle,
+  ArrowLeft,
+  Bell,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Link2,
+  Lock,
+  Server,
+  ShieldCheck,
+  User,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import type {
   Locale,
   PendingOAuthProfile,
@@ -10,12 +25,15 @@ import type {
 } from '../types/notify';
 import { getDict, LOCALE_LABELS } from '../lib/i18n';
 import { apiRequest, ApiError } from '../lib/api';
+import { openCenteredOAuthPopup } from '../lib/oauthPopup';
+import { ThemeSelector } from './ThemeSelector';
+import { TurnstileWidget } from './TurnstileWidget';
 
 interface LoginViewProps {
   locale: Locale;
   setLocale: (l: Locale) => void;
   theme: ThemeMode;
-  toggleTheme: () => void;
+  setTheme: (mode: ThemeMode) => void;
   initialPendingOAuth?: PendingOAuthProfile | null;
   onNotify: (type: ToastType, message: string, detail?: string) => void;
   onAuthenticated: (payload: {
@@ -30,20 +48,30 @@ export function LoginView({
   locale,
   setLocale,
   theme,
-  toggleTheme,
+  setTheme,
   initialPendingOAuth = null,
   onNotify,
   onAuthenticated,
   onBackHome,
 }: LoginViewProps) {
   const t = getDict(locale);
+  const isZh = locale === 'zh-CN';
+  const isJa = locale === 'ja-JP';
+
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // wimotek/OAuth popup state
+  // wimotek/OAuth popup & activation state (hidden until verified & officially enabled)
+  const [oauthEnabled, setOauthEnabled] = useState(false);
   const [ssoLoading, setSsoLoading] = useState(false);
+  // Cloudflare Turnstile anti-bot state
+  const [turnstileEnabled, setTurnstileEnabled] = useState(false);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [pendingOAuth, setPendingOAuth] = useState<PendingOAuthProfile | null>(initialPendingOAuth);
   const [pendingMode, setPendingMode] = useState<'bind' | 'register'>('bind');
   const [bindUsername, setBindUsername] = useState('');
@@ -70,8 +98,14 @@ export function LoginView({
         token?: string;
         user?: UserAccount;
         system?: SystemConfig;
+        oauthEnabled?: boolean;
+        turnstile?: { enabled: boolean; siteKey: string };
         pendingOAuth?: PendingOAuthProfile | null;
       }>('/api/auth/status');
+
+      setOauthEnabled(Boolean(status.oauthEnabled));
+      setTurnstileEnabled(Boolean(status.turnstile?.enabled && status.turnstile?.siteKey));
+      setTurnstileSiteKey(status.turnstile?.siteKey || '');
 
       if (status.authenticated && status.token && status.user) {
         onNotify('success', `Welcome back, ${status.user.displayName}`);
@@ -91,9 +125,13 @@ export function LoginView({
         setPendingError(null);
       }
     } catch {
-      // ignore transient status errors
+      // keep SSO hidden and Turnstile non-blocking if status endpoint fails
     }
   }, [onAuthenticated, onNotify]);
+
+  useEffect(() => {
+    void hydrateOAuthStatus();
+  }, [hydrateOAuthStatus]);
 
   useEffect(() => {
     if (initialPendingOAuth) {
@@ -108,7 +146,7 @@ export function LoginView({
     const handleMessage = (event: MessageEvent) => {
       // Strict same-origin validation (never trust wildcard origins)
       if (event.origin !== window.location.origin) return;
-      if (!popupRef.current || event.source !== popupRef.current) return;
+      if (popupRef.current && event.source && event.source !== popupRef.current) return;
 
       const msgType = event.data?.type;
       if (msgType === 'OAUTH_AUTH_SUCCESS' || msgType === 'OAUTH_PENDING_BIND') {
@@ -135,29 +173,42 @@ export function LoginView({
   }, [hydrateOAuthStatus, onNotify, stopPolling]);
 
   const handleUnifiedSso = async (forcePromptLogin = false) => {
+    if (!oauthEnabled) {
+      setError(t.login.ssoDisabledHint);
+      return;
+    }
+
     setError(null);
     setSsoLoading(true);
+
+    // Open centered small popup synchronously inside user click gesture to prevent popup blockers
+    const popup = openCenteredOAuthPopup('wimotek_oauth_popup', 520, 680);
+    if (!popup) {
+      setSsoLoading(false);
+      const blockedMsg = isZh
+        ? '弹窗被浏览器拦截，请允许本站弹出窗口后重试。'
+        : isJa
+          ? 'ポップアップがブロックされました。許可してから再試行してください。'
+          : 'Popup window was blocked by your browser. Please allow popups and try again.';
+      setError(blockedMsg);
+      onNotify('warning', blockedMsg);
+      return;
+    }
+
     try {
       const params = new URLSearchParams();
       params.set('returnTo', '/');
       if (forcePromptLogin) params.set('prompt', 'login');
       const qs = `?${params.toString()}`;
 
-      // Standalone top-level browser (e.g. https://us2.wimotek.com): direct redirect to /login avoids popup blockers
-      if (window.top === window.self) {
-        window.location.assign(`/login${qs}`);
-        return;
-      }
-
-      // Embedded iframe (e.g. AI Studio preview): open authorization URL in a popup
       const { url } = await apiRequest<{ url: string }>(`/api/auth/url${qs}`);
-      const popup = window.open(url, 'wimotek_oauth_popup', 'width=600,height=720');
-      if (!popup) {
+      if (popup.closed) {
         setSsoLoading(false);
-        setError('Please allow popups for this site to continue with Unified SSO.');
         return;
       }
 
+      // Navigate centered popup directly to OAuth provider authorization URL (never a container route)
+      popup.location.replace(url);
       popupRef.current = popup;
       stopPolling();
       pollTimerRef.current = window.setInterval(async () => {
@@ -166,8 +217,13 @@ export function LoginView({
         popupRef.current = null;
         setSsoLoading(false);
         await hydrateOAuthStatus();
-      }, 500);
+      }, 450);
     } catch (err) {
+      try {
+        if (!popup.closed) popup.close();
+      } catch {
+        // ignore
+      }
       setSsoLoading(false);
       const msg = err instanceof ApiError ? err.message : 'Failed to initiate Unified SSO';
       setError(msg);
@@ -178,13 +234,17 @@ export function LoginView({
   const handleBindSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!bindUsername.trim() || !bindPassword) {
-      setPendingError('Please enter your existing local username/email and password');
+      setPendingError(
+        isZh
+          ? '请输入已有本地账号的用户名/邮箱和密码'
+          : 'Please enter your existing local username/email and password'
+      );
       return;
     }
     setPendingError(null);
     setPendingSubmitting(true);
     try {
-      const res = await apiRequest<{ token: string; user: UserAccount; system?: SystemConfig }>(
+      const res = await apiRequest<{ token: string; user: UserAccount; system?: SystemConfig; demoApiKey?: string }>(
         '/api/auth/oauth/bind',
         {
           method: 'POST',
@@ -206,7 +266,7 @@ export function LoginView({
     setPendingError(null);
     setPendingSubmitting(true);
     try {
-      const res = await apiRequest<{ token: string; user: UserAccount; system?: SystemConfig }>(
+      const res = await apiRequest<{ token: string; user: UserAccount; system?: SystemConfig; demoApiKey?: string }>(
         '/api/auth/oauth/register',
         {
           method: 'POST',
@@ -239,43 +299,90 @@ export function LoginView({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password) {
-      setError('Please enter both username and password');
+      setError(isZh ? '请输入用户名和密码' : 'Please enter both username and password');
+      return;
+    }
+    if (turnstileEnabled && !turnstileToken) {
+      setError(t.login.turnstileRequired);
       return;
     }
     setError(null);
     setLoading(true);
     try {
-      const res = await apiRequest<{ token: string; user: UserAccount }>('/api/auth/login', {
+      const res = await apiRequest<{ token: string; user: UserAccount; demoApiKey?: string }>('/api/auth/login', {
         method: 'POST',
-        body: { username, password },
+        body: {
+          username: username.trim(),
+          password,
+          ...(turnstileEnabled ? { turnstileToken } : {}),
+        },
       });
       onNotify('success', `Welcome back, ${res.user.displayName}`);
       onAuthenticated(res);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Sign-in failed');
+      if (turnstileEnabled) {
+        setTurnstileToken('');
+        setTurnstileResetKey((k) => k + 1);
+      }
     } finally {
       setLoading(false);
     }
   };
 
+  const highlights = [
+    {
+      icon: Bell,
+      title: isZh ? '10+ 通知渠道统一路由' : isJa ? '10+ 通知チャネル統合配信' : '10+ Notification Channels',
+      desc: isZh
+        ? '企业微信、钉钉、飞书、Web Push、Telegram、Webhook 与个人 Push Key 一站式调度。'
+        : isJa
+          ? 'WeCom・DingTalk・Feishu・Web Push・Telegram・Webhook を一元ルーティング。'
+          : 'Route alerts across WeCom, DingTalk, Feishu, Web Push, Telegram, Webhook, and Push Key.',
+    },
+    {
+      icon: Server,
+      title: isZh ? 'SMTP 弹性配额中继池' : isJa ? 'SMTP クォータ管理・自動切替' : 'Quota-Aware SMTP Failover',
+      desc: isZh
+        ? 'Brevo、MailerSend、Resend 多节点自动故障转移、UTC 定时重置与发件人对齐。'
+        : isJa
+          ? 'Brevo・MailerSend・Resend の残枠監視・UTC 自動リセット・障害時自動切替。'
+          : 'Automatic failover, UTC quota resets, and SPF/DKIM sender alignment across relays.',
+    },
+    {
+      icon: ShieldCheck,
+      title: isZh ? 'OIDC 1.0 + PKCE 统一认证' : isJa ? 'OIDC 1.0 + PKCE 統合認証' : 'OIDC 1.0 + PKCE Security',
+      desc: isZh
+        ? '支持 wimotek/OAuth 弹窗登录、后台连通性测试门禁与本地账号安全绑定。'
+        : isJa
+          ? 'wimotek/OAuth ポップアップ認証、接続検証ゲート、ローカルアカウント紐付け対応。'
+          : 'Centered popup SSO with backend link verification before activation and account binding.',
+    },
+  ];
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <header className="border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-6 px-6 py-4">
-          <div className="flex items-center gap-4 shrink-0">
-            <div className="font-display text-lg font-bold tracking-tight whitespace-nowrap">notify</div>
+    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {/* Clean single-row header */}
+      <header className="border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
+        <div className="mx-auto flex h-14 max-w-5xl items-center justify-between gap-4 px-6">
+          <div className="flex items-center gap-5 shrink-0">
+            <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
+              <Activity className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+              <span className="font-display text-base font-bold tracking-tight">notify</span>
+            </div>
             {onBackHome && (
               <button
                 type="button"
                 onClick={onBackHome}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-blue-600 whitespace-nowrap dark:text-slate-400 dark:hover:text-blue-400"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 transition-colors hover:text-blue-600 whitespace-nowrap shrink-0 dark:text-slate-400 dark:hover:text-blue-400"
               >
-                <ArrowLeft className="h-3.5 w-3.5" />
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
                 {t.login.backHome}
               </button>
             )}
           </div>
-          <div className="flex items-center gap-3 shrink-0">
+
+          <div className="flex items-center gap-2.5 shrink-0">
             <select
               aria-label="Language"
               value={locale}
@@ -288,89 +395,195 @@ export function LoginView({
                 </option>
               ))}
             </select>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              {theme === 'dark' ? t.common.themeLight : t.common.themeDark}
-            </button>
+            <ThemeSelector theme={theme} setTheme={setTheme} locale={locale} />
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-xl px-6 py-12">
-        <section className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8 dark:border-slate-800 dark:bg-slate-900">
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            {t.login.title}
-          </h1>
-          <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">{t.login.subtitle}</p>
-
-          <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+      {/* Balanced 2-column Auth Workspace */}
+      <main className="mx-auto flex w-full max-w-5xl flex-1 items-center px-6 py-10 sm:py-14">
+        <div className="grid w-full items-stretch gap-8 lg:grid-cols-12">
+          {/* Primary Sign-In Card */}
+          <section className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-7 sm:p-9 lg:col-span-7 dark:border-slate-800 dark:bg-slate-900">
             <div>
-              <label htmlFor="login-username" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                {t.login.username}
-              </label>
-              <input
-                id="login-username"
-                type="text"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="admin@acme-sme.io"
-                className="ergo-input block rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="login-password" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                {t.login.password}
-              </label>
-              <input
-                id="login-password"
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••••••"
-                className="ergo-input block rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </div>
-
-            {error && (
-              <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
-                {error}
+              <div className="text-xs font-medium text-blue-600 dark:text-blue-400">
+                {isZh ? '控制台身份认证' : isJa ? 'コンソール認証' : 'Console Authentication'}
+              </div>
+              <h1 className="mt-1.5 font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-[26px] dark:text-slate-50">
+                {t.login.title}
+              </h1>
+              <p className="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+                {t.login.subtitle}
               </p>
-            )}
 
-            <div className="pt-1">
-              <button
-                type="submit"
-                disabled={loading}
-                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                {loading ? t.common.loading : t.login.submit}
-              </button>
-            </div>
-          </form>
+              <form onSubmit={handleSubmit} className="mt-7 space-y-4">
+                <div>
+                  <label
+                    htmlFor="login-username"
+                    className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    {t.login.username}
+                  </label>
+                  <div className="relative">
+                    <User
+                      className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="login-username"
+                      type="text"
+                      autoComplete="username"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder="admin@acme-sme.io"
+                      className="block h-11 w-full rounded-lg border border-slate-300 bg-white pr-3.5 pl-10 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
+                    />
+                  </div>
+                </div>
 
-          {/* wimotek/OAuth Unified SSO (OIDC 1.0 + PKCE S256) */}
-          <div className="mt-8 border-t border-slate-200 pt-6 dark:border-slate-800">
-            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.login.socialTitle}</p>
-            <div className="mt-3 flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                disabled={ssoLoading}
-                onClick={() => handleUnifiedSso(false)}
-                className="inline-flex items-center gap-2 rounded-md border border-blue-200 bg-blue-50/70 px-4 py-2.5 text-xs font-semibold text-blue-700 transition-colors hover:bg-blue-100/70 disabled:opacity-60 whitespace-nowrap dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-950"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                {ssoLoading ? t.common.loading : t.login.ssoButton}
-              </button>
+                <div>
+                  <label
+                    htmlFor="login-password"
+                    className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    {t.login.password}
+                  </label>
+                  <div className="relative">
+                    <Lock
+                      className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="login-password"
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••••••"
+                      className="block h-11 w-full rounded-lg border border-slate-300 bg-white pr-11 pl-10 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1.5 text-slate-400 transition-colors hover:text-slate-700 dark:text-slate-500 dark:hover:text-slate-200"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {turnstileEnabled && turnstileSiteKey && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                    <TurnstileWidget
+                      siteKey={turnstileSiteKey}
+                      theme={theme === 'system' ? 'auto' : theme}
+                      language={locale.toLowerCase()}
+                      resetKey={turnstileResetKey}
+                      onVerify={(tok) => {
+                        setTurnstileToken(tok);
+                        setError((prev) => (prev === t.login.turnstileRequired ? null : prev));
+                      }}
+                      onExpire={() => setTurnstileToken('')}
+                      onError={() => setTurnstileToken('')}
+                    />
+                  </div>
+                )}
+
+                {error && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs leading-relaxed text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{error}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loading || (turnstileEnabled && !turnstileToken)}
+                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <KeyRound className="h-4 w-4" aria-hidden="true" />
+                  {loading ? t.common.loading : t.login.submit}
+                </button>
+
+                {turnstileEnabled && (
+                  <p className="flex items-center justify-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                    <span>{t.login.turnstileHint}</span>
+                  </p>
+                )}
+              </form>
+
+              {/* Show wimotek/OAuth Unified SSO ONLY after Link Test passes and Admin enables it */}
+              {oauthEnabled && (
+                <>
+                  <div className="my-7 flex items-center gap-3">
+                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                    <span className="text-xs font-medium text-slate-400 dark:text-slate-500">
+                      {t.login.socialTitle}
+                    </span>
+                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                  </div>
+
+                  <div>
+                    <button
+                      type="button"
+                      disabled={ssoLoading}
+                      onClick={() => handleUnifiedSso(false)}
+                      className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-4 text-sm font-semibold text-slate-900 transition-colors hover:border-blue-400 hover:bg-blue-50/60 hover:text-blue-700 disabled:opacity-60 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100 dark:hover:border-blue-500 dark:hover:bg-blue-950/50 dark:hover:text-blue-300"
+                    >
+                      <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      {ssoLoading ? t.common.loading : t.login.ssoButton}
+                    </button>
+                    <p className="mt-2 text-center text-xs text-slate-500 dark:text-slate-400">
+                      {t.login.ssoPopupHint}
+                    </p>
+                  </div>
+                </>
+              )}
             </div>
-          </div>
-        </section>
+          </section>
+
+          {/* Right Brand Context Column */}
+          <aside className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-7 sm:p-8 lg:col-span-5 dark:border-slate-800 dark:bg-slate-900">
+            <div>
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                {isZh ? '平台能力概览' : isJa ? 'プラットフォーム概要' : 'Platform Capabilities'}
+              </div>
+              <h2 className="mt-1.5 font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50">
+                {isZh
+                  ? '私有化商业通知与中继中枢'
+                  : isJa
+                    ? 'プライベート通知・リレー基盤'
+                    : 'Self-Hosted Notification Hub'}
+              </h2>
+
+              <div className="mt-6 divide-y divide-slate-100 dark:divide-slate-800/80">
+                {highlights.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <div key={item.title} className="flex items-start gap-3.5 py-4 first:pt-0 last:pb-0">
+                      <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-blue-600 dark:bg-slate-800 dark:text-blue-400">
+                        <Icon className="h-4 w-4" aria-hidden="true" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {item.title}
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                          {item.desc}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </aside>
+        </div>
       </main>
 
       {/* First-Time OIDC User Bind / Register Centered Modal */}

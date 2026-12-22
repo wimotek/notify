@@ -103,6 +103,7 @@ func (d *Database) migrate(ctx context.Context) error {
 			group_id VARCHAR(64) NOT NULL,
 			api_key_hash VARCHAR(128) NOT NULL,
 			preferred_channels TEXT NOT NULL,
+			allow_system_smtp_pool BOOLEAN NOT NULL DEFAULT FALSE,
 			status VARCHAR(32) NOT NULL DEFAULT 'active',
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
@@ -117,6 +118,7 @@ func (d *Database) migrate(ctx context.Context) error {
 		)`,
 		`CREATE TABLE IF NOT EXISTS smtp_relays (
 			id VARCHAR(64) PRIMARY KEY,
+			owner_user_id VARCHAR(64) NOT NULL DEFAULT '',
 			name VARCHAR(128) NOT NULL,
 			provider VARCHAR(64) NOT NULL,
 			host VARCHAR(255) NOT NULL,
@@ -140,6 +142,7 @@ func (d *Database) migrate(ctx context.Context) error {
 		)`,
 		`CREATE TABLE IF NOT EXISTS channels (
 			id VARCHAR(64) PRIMARY KEY,
+			owner_user_id VARCHAR(64) NOT NULL DEFAULT '',
 			name VARCHAR(128) NOT NULL,
 			type VARCHAR(64) NOT NULL,
 			config_json TEXT NOT NULL,

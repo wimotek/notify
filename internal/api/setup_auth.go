@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,31 +24,37 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const sessionCookieName = "notify_session"
+const (
+	sessionCookieName = "notify_session"
+	loginMaxAttempts  = 15
+	loginWindow       = 10 * time.Minute
+)
 
 type Server struct {
-	mu           sync.RWMutex
-	dataDir      string
-	certInfo     tlsutil.CertInfo
-	cfg          BootstrapConfig
-	database     *db.Database
-	cache        *cache.HybridCache
-	state        WorkspaceState
-	sessions     map[string]sessionEntry
-	oauthStates  map[string]pendingOAuthState
-	pendingBinds map[string]pendingOAuthBind
+	mu            sync.RWMutex
+	dataDir       string
+	certInfo      tlsutil.CertInfo
+	cfg           BootstrapConfig
+	database      *db.Database
+	cache         *cache.HybridCache
+	state         WorkspaceState
+	sessions      map[string]sessionEntry
+	oauthStates   map[string]pendingOAuthState
+	pendingBinds  map[string]pendingOAuthBind
+	loginAttempts map[string]loginAttemptBucket
 }
 
 func NewServer(dataDir string, certInfo tlsutil.CertInfo, initialCfg BootstrapConfig, database *db.Database, cacheStore *cache.HybridCache) *Server {
 	s := &Server{
-		dataDir:      dataDir,
-		certInfo:     certInfo,
-		cfg:          initialCfg,
-		database:     database,
-		cache:        cacheStore,
-		sessions:     make(map[string]sessionEntry),
-		oauthStates:  make(map[string]pendingOAuthState),
-		pendingBinds: make(map[string]pendingOAuthBind),
+		dataDir:       dataDir,
+		certInfo:      certInfo,
+		cfg:           initialCfg,
+		database:      database,
+		cache:         cacheStore,
+		sessions:      make(map[string]sessionEntry),
+		oauthStates:   make(map[string]pendingOAuthState),
+		pendingBinds:  make(map[string]pendingOAuthBind),
+		loginAttempts: make(map[string]loginAttemptBucket),
 	}
 	s.loadStateLocked()
 	s.ensureVAPIDLocked()
@@ -124,6 +131,12 @@ func LoadBootstrapConfig(dataDir string, envDefaults BootstrapConfig) BootstrapC
 			}
 			if cfg.VAPIDSubject == "" && envDefaults.VAPIDSubject != "" {
 				cfg.VAPIDSubject = envDefaults.VAPIDSubject
+			}
+			if cfg.TurnstileSiteKey == "" && envDefaults.TurnstileSiteKey != "" {
+				cfg.TurnstileSiteKey = envDefaults.TurnstileSiteKey
+			}
+			if cfg.TurnstileSecretKey == "" && envDefaults.TurnstileSecretKey != "" {
+				cfg.TurnstileSecretKey = envDefaults.TurnstileSecretKey
 			}
 		}
 	}
@@ -261,6 +274,14 @@ func (s *Server) loadStateLocked() {
 		if st.AppletRuns == nil {
 			st.AppletRuns = []AppletRunRecord{}
 		}
+		for i := range st.Users {
+			if isAdminUser(st.Users[i]) {
+				st.Users[i].AllowSystemSMTPPool = true
+			}
+			if st.Users[i].PersonalSMTPStrategy == "" {
+				st.Users[i].PersonalSMTPStrategy = "failover"
+			}
+		}
 		s.state = st
 	}
 	s.ensureAutomationStateLocked()
@@ -340,14 +361,18 @@ func (s *Server) systemDTOLocked() SystemConfigDTO {
 		RedisDB:             s.cfg.Redis.DB,
 		RedisTLS:            s.cfg.Redis.TLS || strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.cfg.Redis.Addr)), "rediss://"),
 		IssuerURL:           s.cfg.IssuerURL,
-		OIDCEnabled:         true,
+		OIDCEnabled:         s.oauthEnabledLocked(),
 		OAuth: OAuthConfigDTO{
 			Issuer:                   s.cfg.OAuthIssuer,
 			ClientID:                 s.cfg.OAuthClientID,
 			HasClientSecret:          s.cfg.OAuthClientSecret != "",
 			RedirectURI:              s.cfg.OAuthRedirectURI,
 			AllowNewUserRegistration: s.cfg.AllowNewUserReg,
+			Verified:                 s.cfg.OAuthVerified,
+			Enabled:                  s.oauthEnabledLocked(),
+			LastTestResult:           s.cfg.OAuthLastTestResult,
 		},
+		Turnstile:        s.turnstileConfigDTOLocked(),
 		SocialProviders:  SocialProvidersDTO{},
 		TLSMode:          tlsMode,
 		TLSCertSubject:   s.certInfo.Subject,
@@ -356,6 +381,85 @@ func (s *Server) systemDTOLocked() SystemConfigDTO {
 		SMTPInbound:      s.cfg.SMTPInbound,
 		RelayAlertPolicy: s.cfg.RelayAlertPolicy,
 	}
+}
+
+func (s *Server) oauthEnabledLocked() bool {
+	return s.cfg.OAuthEnabled && s.cfg.OAuthVerified && strings.TrimSpace(s.cfg.OAuthIssuer) != "" && strings.TrimSpace(s.cfg.OAuthClientID) != ""
+}
+
+func (s *Server) effectiveTurnstileLocked() (enforced bool, siteKey string, secretKey string) {
+	siteKey = strings.TrimSpace(s.cfg.TurnstileSiteKey)
+	if siteKey == "" {
+		siteKey = strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY"))
+	}
+	secretKey = strings.TrimSpace(s.cfg.TurnstileSecretKey)
+	if secretKey == "" {
+		secretKey = strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY"))
+	}
+	enforced = s.cfg.TurnstileEnabled && siteKey != "" && secretKey != ""
+	return
+}
+
+func (s *Server) turnstileConfigDTOLocked() TurnstileConfigDTO {
+	_, siteKey, secretKey := s.effectiveTurnstileLocked()
+	return TurnstileConfigDTO{
+		Enabled:      s.cfg.TurnstileEnabled,
+		SiteKey:      siteKey,
+		HasSecretKey: secretKey != "",
+	}
+}
+
+func requestClientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		if ip := strings.TrimSpace(parts[0]); ip != "" {
+			return ip
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	if addr := strings.TrimSpace(r.RemoteAddr); addr != "" {
+		return addr
+	}
+	return "unknown"
+}
+
+func verifyTurnstileToken(ctx context.Context, token, secretKey, remoteIP string) bool {
+	if strings.TrimSpace(token) == "" || strings.TrimSpace(secretKey) == "" {
+		return false
+	}
+	form := url.Values{}
+	form.Set("secret", secretKey)
+	form.Set("response", token)
+	if remoteIP != "" && remoteIP != "unknown" {
+		form.Set("remoteip", remoteIP)
+	}
+	vCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(vCtx, http.MethodPost, "https://challenges.cloudflare.com/turnstile/v0/siteverify", strings.NewReader(form.Encode()))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var payload struct {
+		Success bool `json:"success"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return false
+	}
+	return payload.Success
 }
 
 func (s *Server) userDTOLocked(u StoredUser) UserAccountDTO {
@@ -378,6 +482,14 @@ func (s *Server) userDTOLocked(u StoredUser) UserAccountDTO {
 	if ids == nil {
 		ids = []OAuthIdentity{}
 	}
+	allowSysSMTP := u.AllowSystemSMTPPool
+	if isAdminUser(u) {
+		allowSysSMTP = true
+	}
+	personalStrat := u.PersonalSMTPStrategy
+	if personalStrat == "" {
+		personalStrat = "failover"
+	}
 	return UserAccountDTO{
 		ID:                      u.ID,
 		Username:                u.Username,
@@ -389,6 +501,8 @@ func (s *Server) userDTOLocked(u StoredUser) UserAccountDTO {
 		PreferredChannels:       prefs,
 		RoutingRules:            rules,
 		PersonalChannelTargets:  u.PersonalChannelTargets,
+		AllowSystemSMTPPool:     allowSysSMTP,
+		PersonalSMTPStrategy:    personalStrat,
 		APIKeyPrefix:            u.APIKeyPrefix,
 		APIKeyMasked:            u.APIKeyMasked,
 		APIKeyCreatedAt:         u.APIKeyCreatedAt,
@@ -757,6 +871,8 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		GroupID:               adminGroup.ID,
 		PreferredChannels:     []string{},
 		RoutingRules:          []NotificationRoutingRule{},
+		AllowSystemSMTPPool:   true,
+		PersonalSMTPStrategy:  "failover",
 		APIKeyPrefix:          apiPrefix,
 		APIKeyMasked:          apiMasked,
 		APIKeyHash:            apiHash,
@@ -955,6 +1071,9 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oauthConfigured := s.cfg.OAuthIssuer != "" && s.cfg.OAuthClientID != ""
+	oauthVerified := s.cfg.OAuthVerified
+	oauthEnabled := s.oauthEnabledLocked()
+	tsEnforced, tsSiteKey, _ := s.effectiveTurnstileLocked()
 	allowReg := s.cfg.AllowNewUserReg
 	var pendingPayload any = nil
 	if _, entry, hasPending := s.getPendingBindFromRequestLocked(r); hasPending {
@@ -969,11 +1088,22 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
+	tsPublicSiteKey := ""
+	if tsEnforced {
+		tsPublicSiteKey = tsSiteKey
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated":            false,
 		"oauthConfigured":          oauthConfigured,
+		"oauthVerified":            oauthVerified,
+		"oauthEnabled":             oauthEnabled,
 		"allowNewUserRegistration": allowReg,
-		"pendingOAuth":             pendingPayload,
+		"turnstile": map[string]any{
+			"enabled": tsEnforced,
+			"siteKey": tsPublicSiteKey,
+		},
+		"pendingOAuth": pendingPayload,
 	})
 }
 
@@ -995,15 +1125,38 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"user": dto, "system": sys})
 }
 
+func (s *Server) recordLoginFailureLocked(ip string, now time.Time) {
+	rec := s.loginAttempts[ip]
+	if now.After(rec.ResetAt) {
+		s.loginAttempts[ip] = loginAttemptBucket{Count: 1, ResetAt: now.Add(loginWindow)}
+		return
+	}
+	rec.Count++
+	s.loginAttempts[ip] = rec
+}
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w)
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	clientIP := requestClientIP(r)
+	now := time.Now()
+	s.mu.RLock()
+	rec := s.loginAttempts[clientIP]
+	tsEnforced, _, tsSecret := s.effectiveTurnstileLocked()
+	s.mu.RUnlock()
+
+	if now.Before(rec.ResetAt) && rec.Count >= loginMaxAttempts {
+		writeError(w, http.StatusTooManyRequests, "尝试登录过于频繁，请稍后再试 (Too many login attempts)")
+		return
+	}
+
 	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username       string `json:"username"`
+		Password       string `json:"password"`
+		TurnstileToken string `json:"turnstileToken"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -1015,6 +1168,21 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if tsEnforced {
+		tokenStr := strings.TrimSpace(req.TurnstileToken)
+		if tokenStr == "" {
+			writeError(w, http.StatusBadRequest, "请先完成 Cloudflare 人机验证 (Turnstile verification required)")
+			return
+		}
+		if !verifyTurnstileToken(r.Context(), tokenStr, tsSecret, clientIP) {
+			s.mu.Lock()
+			s.recordLoginFailureLocked(clientIP, time.Now())
+			s.mu.Unlock()
+			writeError(w, http.StatusForbidden, "Cloudflare 人机验证未通过，请刷新后重试 (Turnstile verification failed)")
+			return
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.state.Users {
@@ -1023,13 +1191,16 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if u.Status != "active" {
+			s.recordLoginFailureLocked(clientIP, time.Now())
 			writeError(w, http.StatusUnauthorized, "Account is locked")
 			return
 		}
 		if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)); err != nil {
+			s.recordLoginFailureLocked(clientIP, time.Now())
 			writeError(w, http.StatusUnauthorized, "Invalid username or password")
 			return
 		}
+		delete(s.loginAttempts, clientIP)
 		u.LastLoginAt = time.Now().UTC().Format(time.RFC3339)
 		_ = s.saveStateLocked()
 		token := s.createSessionLocked(u.ID)
@@ -1041,6 +1212,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	s.recordLoginFailureLocked(clientIP, time.Now())
 	writeError(w, http.StatusUnauthorized, "Invalid username or password")
 }
 

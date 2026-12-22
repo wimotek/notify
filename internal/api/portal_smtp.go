@@ -78,7 +78,23 @@ func (s *Server) ensureVAPIDLocked() {
 
 func (s *Server) hasEnabledSMTPLocked() bool {
 	for _, rel := range s.state.Relays {
-		if rel.Enabled {
+		if rel.OwnerUserID == "" && rel.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) hasEnabledSMTPForUserLocked(user StoredUser) bool {
+	allowSys := canUseSystemSMTPLocked(user)
+	for _, rel := range s.state.Relays {
+		if !rel.Enabled {
+			continue
+		}
+		if rel.OwnerUserID == user.ID {
+			return true
+		}
+		if allowSys && rel.OwnerUserID == "" {
 			return true
 		}
 	}
@@ -87,7 +103,7 @@ func (s *Server) hasEnabledSMTPLocked() bool {
 
 func (s *Server) ensureWebPushChannelLocked() StoredChannel {
 	for _, ch := range s.state.Channels {
-		if ch.Type == "webpush" {
+		if ch.OwnerUserID == "" && ch.Type == "webpush" {
 			return ch
 		}
 	}
@@ -116,12 +132,17 @@ func (s *Server) handlePublicOverview(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	activeChannels := 0
 	for _, c := range s.state.Channels {
-		if c.Enabled {
+		if c.OwnerUserID == "" && c.Enabled {
 			activeChannels++
 		}
 	}
 	healthyRelays := 0
+	totalRelays := 0
 	for _, rel := range s.state.Relays {
+		if rel.OwnerUserID != "" {
+			continue
+		}
+		totalRelays++
 		if rel.Enabled && rel.Status == "healthy" {
 			healthyRelays++
 		}
@@ -143,7 +164,6 @@ func (s *Server) handlePublicOverview(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	inbound := s.cfg.SMTPInbound
-	totalRelays := len(s.state.Relays)
 	s.mu.RUnlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -187,7 +207,10 @@ func (s *Server) buildUserPortalLocked(user StoredUser) map[string]any {
 	allowedChannels := make([]ChannelDTO, 0, len(s.state.Channels))
 	configuredChannelsCount := 0
 	for _, ch := range s.state.Channels {
-		permitted := len(allowedSet) == 0 || allowedSet[ch.Type] || ch.Type == "webpush"
+		if ch.OwnerUserID != "" && ch.OwnerUserID != user.ID {
+			continue
+		}
+		permitted := ch.OwnerUserID == user.ID || len(allowedSet) == 0 || allowedSet[ch.Type] || ch.Type == "webpush"
 		if !permitted {
 			continue
 		}
@@ -309,8 +332,9 @@ func (s *Server) buildUserPortalLocked(user StoredUser) map[string]any {
 			"vapidSubject":   s.cfg.VAPIDSubject,
 			"subscriptions":  subs,
 		},
-		"recentLogs":  recentLogs,
-		"recentQueue": recentQueue,
+		"recentLogs":       recentLogs,
+		"recentQueue":      recentQueue,
+		"systemSmtpAccess": s.systemSMTPAccessForUserLocked(user),
 	}
 }
 
@@ -982,7 +1006,7 @@ func (s *Server) handleMeWebPush(w http.ResponseWriter, r *http.Request) {
 		if req.AutoEnableChannel == nil || *req.AutoEnableChannel {
 			wpCh := s.ensureWebPushChannelLocked()
 			if wpCh.Enabled {
-				hasSMTP := s.hasEnabledSMTPLocked()
+				hasSMTP := s.hasEnabledSMTPForUserLocked(user)
 				for i := range s.state.Users {
 					if s.state.Users[i].ID == user.ID {
 						nextPrefs := make([]string, 0, len(s.state.Users[i].PreferredChannels)+1)
@@ -1441,6 +1465,9 @@ func (s *Server) handleSMTPAlerts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) buildSMTPPoolLocked() *smtppool.Pool {
 	poolRelays := make([]*smtppool.Relay, 0, len(s.state.Relays))
 	for _, rel := range s.state.Relays {
+		if rel.OwnerUserID != "" {
+			continue
+		}
 		poolRelays = append(poolRelays, &smtppool.Relay{
 			ID:                  rel.ID,
 			Name:                rel.Name,
@@ -1610,7 +1637,7 @@ func (s *Server) handleSMTPQueue(w http.ResponseWriter, r *http.Request) {
 				s.state.SMTPQueue[i].RelayUsed = res.relayUsed
 				s.state.SMTPQueue[i].Error = ""
 				for ri := range s.state.Relays {
-					if s.state.Relays[ri].Name == res.relayUsed {
+					if s.state.Relays[ri].OwnerUserID == "" && s.state.Relays[ri].Name == res.relayUsed {
 						s.state.Relays[ri].UsedToday++
 						s.state.Relays[ri].UsedThisMonth++
 						s.state.Relays[ri].LastUsedAt = res.ts
@@ -1669,7 +1696,7 @@ func (s *Server) handleSMTPQueue(w http.ResponseWriter, r *http.Request) {
 					s.state.SMTPQueue[i].RelayUsed = relayUsed
 					s.state.SMTPQueue[i].Error = ""
 					for ri := range s.state.Relays {
-						if s.state.Relays[ri].Name == relayUsed {
+						if s.state.Relays[ri].OwnerUserID == "" && s.state.Relays[ri].Name == relayUsed {
 							s.state.Relays[ri].UsedToday++
 							s.state.Relays[ri].UsedThisMonth++
 							s.state.Relays[ri].LastUsedAt = now
@@ -1747,8 +1774,21 @@ func (s *Server) handleSMTPInboundSubmit(w http.ResponseWriter, r *http.Request)
 
 	s.mu.RLock()
 	inbound := s.cfg.SMTPInbound
-	relays := append([]StoredSMTPRelay(nil), s.state.Relays...)
-	strategy := s.cfg.SMTPStrategy
+	personalRelays := make([]StoredSMTPRelay, 0)
+	systemRelays := make([]StoredSMTPRelay, 0)
+	for _, rel := range s.state.Relays {
+		if rel.OwnerUserID == actor.ID {
+			personalRelays = append(personalRelays, rel)
+		} else if rel.OwnerUserID == "" {
+			systemRelays = append(systemRelays, rel)
+		}
+	}
+	allowSysSMTP := canUseSystemSMTPLocked(actor)
+	systemStrategy := s.cfg.SMTPStrategy
+	personalStrategy := actor.PersonalSMTPStrategy
+	if personalStrategy == "" {
+		personalStrategy = "failover"
+	}
 	s.mu.RUnlock()
 
 	if !inbound.Enabled {
@@ -1777,41 +1817,25 @@ func (s *Server) handleSMTPInboundSubmit(w http.ResponseWriter, r *http.Request)
 		CreatedAt:      now,
 	}
 
+	var usedRelayID string
 	okDeliver := true
 	if req.ProcessImmediately == nil || *req.ProcessImmediately {
-		poolRelays := make([]*smtppool.Relay, 0, len(relays))
-		for _, rel := range relays {
-			poolRelays = append(poolRelays, &smtppool.Relay{
-				ID:                  rel.ID,
-				Name:                rel.Name,
-				Provider:            rel.Provider,
-				Host:                rel.Host,
-				Port:                rel.Port,
-				Username:            rel.Username,
-				Password:            rel.Password,
-				FromAddress:         rel.FromAddress,
-				FromName:            rel.FromName,
-				TLSMode:             rel.TLSMode,
-				Priority:            rel.Priority,
-				Weight:              rel.Weight,
-				DailyLimit:          rel.DailyLimit,
-				MonthlyLimit:        rel.MonthlyLimit,
-				UsedToday:           rel.UsedToday,
-				UsedThisMonth:       rel.UsedThisMonth,
-				DailyResetHourUTC:   rel.DailyResetHourUTC,
-				DailyResetMinuteUTC: rel.DailyResetMinuteUTC,
-				MonthlyResetDay:     rel.MonthlyResetDay,
-				MaxRetries:          rel.MaxRetries,
-				RetryBackoffMs:      rel.RetryBackoffMs,
-				Enabled:             rel.Enabled,
-			})
-		}
-		pool := smtppool.NewPool(smtppool.Strategy(strategy), poolRelays)
-		relayUsed, _, err := pool.Send(r.Context(), item.To, item.Subject, item.Body)
+		relayUsed, relayID, _, err := sendSMTPRelayPools(
+			r.Context(),
+			personalRelays,
+			personalStrategy,
+			systemRelays,
+			systemStrategy,
+			allowSysSMTP,
+			item.To,
+			item.Subject,
+			item.Body,
+		)
 		item.ProcessedAt = time.Now().UTC().Format(time.RFC3339)
 		if err == nil {
 			item.Status = "delivered"
 			item.RelayUsed = relayUsed
+			usedRelayID = relayID
 		} else {
 			item.Status = "retrying"
 			item.Error = err.Error()
@@ -1820,6 +1844,16 @@ func (s *Server) handleSMTPInboundSubmit(w http.ResponseWriter, r *http.Request)
 	}
 
 	s.mu.Lock()
+	if usedRelayID != "" {
+		for ri := range s.state.Relays {
+			if s.state.Relays[ri].ID == usedRelayID {
+				s.state.Relays[ri].UsedToday++
+				s.state.Relays[ri].UsedThisMonth++
+				s.state.Relays[ri].LastUsedAt = item.ProcessedAt
+				break
+			}
+		}
+	}
 	s.state.SMTPQueue = append([]SMTPQueueItem{item}, s.state.SMTPQueue...)
 	if len(s.state.SMTPQueue) > 200 {
 		s.state.SMTPQueue = s.state.SMTPQueue[:200]

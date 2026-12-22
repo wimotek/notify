@@ -15,6 +15,9 @@ import { apiRequest, ApiError } from '../lib/api';
 interface ChannelsViewProps {
   locale: Locale;
   channels: NotificationChannel[];
+  isAdmin?: boolean;
+  scope?: 'system' | 'personal';
+  onScopeChange?: (scope: 'system' | 'personal') => void;
   onRefresh: () => Promise<void>;
   onNotify: (type: ToastType, message: string, detail?: string) => void;
 }
@@ -32,9 +35,18 @@ const ALL_TYPES: ChannelType[] = [
   'webpush',
 ];
 
-export function ChannelsView({ locale, channels, onRefresh, onNotify }: ChannelsViewProps) {
+export function ChannelsView({
+  locale,
+  channels,
+  isAdmin = true,
+  scope = 'system',
+  onScopeChange,
+  onRefresh,
+  onNotify,
+}: ChannelsViewProps) {
   const t = getDict(locale);
   const isZh = locale === 'zh-CN';
+  const isPersonal = scope === 'personal';
   const [filterType, setFilterType] = useState<'all' | 'enabled' | 'disabled'>('all');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<NotificationChannel | null>(null);
@@ -110,6 +122,7 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
         type,
         enabled,
         isDefault,
+        scope,
         config: check.config,
         secretValue: activeSchema.secret && secretValue.trim() ? secretValue.trim() : undefined,
       };
@@ -176,9 +189,11 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            {t.channels.title}
+            {isPersonal ? t.channels.myTitle : t.channels.title}
           </h1>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">{t.channels.subtitle}</p>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+            {isPersonal ? t.channels.mySubtitle : t.channels.subtitle}
+          </p>
         </div>
         <button
           type="button"
@@ -190,22 +205,43 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
         </button>
       </div>
 
-      {/* Segmented filter bar */}
-      <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
-        {(['all', 'enabled', 'disabled'] as const).map((key) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => setFilterType(key)}
-            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-              filterType === key
-                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-            }`}
-          >
-            {key === 'all' ? t.common.all : key === 'enabled' ? t.common.enabled : t.common.disabled}
-          </button>
-        ))}
+      {/* Scope switcher (Admin) & Segmented filter bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+          {(['all', 'enabled', 'disabled'] as const).map((key) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFilterType(key)}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                filterType === key
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              {key === 'all' ? t.common.all : key === 'enabled' ? t.common.enabled : t.common.disabled}
+            </button>
+          ))}
+        </div>
+
+        {isAdmin && onScopeChange && (
+          <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+            {(['system', 'personal'] as const).map((sc) => (
+              <button
+                key={sc}
+                type="button"
+                onClick={() => onScopeChange(sc)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  scope === sc
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+              >
+                {sc === 'system' ? t.channels.scopeSystem : t.channels.scopePersonal}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Channels Table */}
@@ -222,7 +258,17 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-            {visible.map((ch) => {
+            {visible.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="px-6 py-12 text-center text-xs text-slate-500 dark:text-slate-400">
+                  {isPersonal
+                    ? isZh
+                      ? '暂未配置个人通知渠道，点击右上角「新增渠道」添加您的 Webhook、飞书、企业微信、钉钉、Telegram 等。'
+                      : 'No personal notification channels configured yet. Click "Add Channel" above to create one.'
+                    : t.common.noData}
+                </td>
+              </tr>
+            ) : visible.map((ch) => {
               const cfg = ch.config || {};
               const endpointSummary =
                 cfg.webhookUrl ||
@@ -285,7 +331,7 @@ export function ChannelsView({ locale, channels, onRefresh, onNotify }: Channels
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                       </button>
-                      {ch.type !== 'smtp' && (
+                      {(ch.type !== 'smtp' || isPersonal) && (
                         <button
                           type="button"
                           onClick={() => handleDelete(ch)}

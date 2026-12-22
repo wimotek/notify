@@ -5,6 +5,7 @@ import {
   CalendarClock,
   Check,
   CheckCircle2,
+  Mail,
   Pause,
   Play,
   Plus,
@@ -15,6 +16,7 @@ import {
   ShieldAlert,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   ChannelType,
@@ -26,6 +28,7 @@ import type {
   SmtpQueueItem,
   SmtpRelay,
   SmtpRoutingStrategy,
+  SystemSmtpAccess,
   ToastType,
 } from '../types/notify';
 import { getChannelLabel, getDict } from '../lib/i18n';
@@ -40,6 +43,11 @@ interface SmtpPoolViewProps {
   alertPolicy: RelayAlertPolicy | null;
   alerts: RelayIncidentAlert[];
   queue: SmtpQueueItem[];
+  simMode: boolean;
+  isAdmin?: boolean;
+  scope?: 'system' | 'personal';
+  onScopeChange?: (scope: 'system' | 'personal') => void;
+  systemSmtpAccess?: SystemSmtpAccess | null;
   onRefresh: () => Promise<void>;
   onNotify: (type: ToastType, message: string, detail?: string) => void;
 }
@@ -122,12 +130,24 @@ export function SmtpPoolView({
   alertPolicy,
   alerts,
   queue,
+  simMode,
+  isAdmin = true,
+  scope = 'system',
+  onScopeChange,
+  systemSmtpAccess,
   onRefresh,
   onNotify,
 }: SmtpPoolViewProps) {
   const t = getDict(locale);
   const isEn = locale === 'en-US';
+  const isPersonal = scope === 'personal';
   const [subTab, setSubTab] = useState<'relays' | 'inbound_queue' | 'alerts'>('relays');
+
+  useEffect(() => {
+    if (isPersonal && subTab !== 'relays') {
+      setSubTab('relays');
+    }
+  }, [isPersonal, subTab]);
 
   // Add Relay modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -183,10 +203,11 @@ export function SmtpPoolView({
   const [inMaxRetries, setInMaxRetries] = useState('3');
   const [savingInbound, setSavingInbound] = useState(false);
 
-  // Live Sender Rewrite rule preview inputs
-  const [previewClientFrom, setPreviewClientFrom] = useState('zabbix@internal.local');
-  const [previewClientFromName, setPreviewClientFromName] = useState('Zabbix Server');
+  // Live Sender Rewrite simulator inputs
+  const [simClientFrom, setSimClientFrom] = useState('zabbix@internal.local');
+  const [simClientFromName, setSimClientFromName] = useState('Zabbix Server');
   const [drainingQueue, setDrainingQueue] = useState(false);
+  const [enqueueingSample, setEnqueueingSample] = useState(false);
 
   // Admin Incident Alert Policy state
   const [alEnabled, setAlEnabled] = useState(true);
@@ -266,7 +287,7 @@ export function SmtpPoolView({
 
   const handleStrategyChange = async (next: SmtpRoutingStrategy) => {
     try {
-      await apiRequest('/api/smtp/strategy', { method: 'PUT', body: { strategy: next } });
+      await apiRequest('/api/smtp/strategy', { method: 'PUT', body: { strategy: next, scope } });
       onNotify('success', `SMTP strategy switched to ${next}`);
       await onRefresh();
     } catch (err) {
@@ -286,6 +307,7 @@ export function SmtpPoolView({
       await apiRequest('/api/smtp', {
         method: 'POST',
         body: {
+          scope,
           name: name.trim(),
           provider,
           host: host.trim(),
@@ -383,6 +405,30 @@ export function SmtpPoolView({
     }
   };
 
+  const handleToggleFault = async (relay: SmtpRelay) => {
+    try {
+      const res = await apiRequest<{ relay: SmtpRelay; alertsTriggered?: RelayIncidentAlert[] }>(
+        `/api/smtp/${relay.id}/toggle-fault`,
+        { method: 'POST' }
+      );
+      const alertCount = res.alertsTriggered?.length || 0;
+      onNotify(
+        res.relay.simulatedFailure ? 'warning' : 'success',
+        res.relay.simulatedFailure
+          ? `${relay.name}: fault injected`
+          : `${relay.name}: restored to healthy`,
+        alertCount > 0
+          ? isEn
+            ? `Triggered ${alertCount} admin incident alert(s)`
+            : `已按告警策略向管理员推送 ${alertCount} 条异常通知`
+          : undefined
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Toggle failed');
+    }
+  };
+
   const handleDelete = async (relay: SmtpRelay) => {
     try {
       await apiRequest(`/api/smtp/${relay.id}`, { method: 'DELETE' });
@@ -414,6 +460,30 @@ export function SmtpPoolView({
       onNotify('error', err instanceof ApiError ? err.message : 'Failed to save inbound config');
     } finally {
       setSavingInbound(false);
+    }
+  };
+
+  const handleEnqueueSample = async () => {
+    setEnqueueingSample(true);
+    try {
+      const res = await apiRequest<{ queueItem: SmtpQueueItem }>('/api/v1/smtp-inbound/submit', {
+        method: 'POST',
+        body: {
+          clientApp: 'Zabbix Server 7.0',
+          clientFrom: simClientFrom.trim() || 'zabbix@internal.local',
+          clientFromName: simClientFromName.trim() || 'Zabbix Server',
+          to: 'ops-lead@acme-sme.io',
+          subject: '[Queued Drill] Node CPU > 95% on app-worker-03',
+          body: 'Simulated third-party SMTP client submission held in queue for worker drain.',
+          processImmediately: false,
+        },
+      });
+      onNotify('info', isEn ? `Enqueued ${res.queueItem.id}` : `已入队 ${res.queueItem.id}（等待出队消费）`);
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof ApiError ? err.message : 'Enqueue failed');
+    } finally {
+      setEnqueueingSample(false);
     }
   };
 
@@ -610,9 +680,11 @@ export function SmtpPoolView({
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            {t.smtp.title}
+            {isPersonal ? t.smtp.myTitle : t.smtp.title}
           </h1>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">{t.smtp.subtitle}</p>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+            {isPersonal ? t.smtp.mySubtitle : t.smtp.subtitle}
+          </p>
         </div>
         {subTab === 'relays' && (
           <button
@@ -629,44 +701,100 @@ export function SmtpPoolView({
         )}
       </div>
 
-      {/* Sub-tabs */}
-      <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
-        <button
-          type="button"
-          onClick={() => setSubTab('relays')}
-          className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
-            subTab === 'relays'
-              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-          }`}
-        >
-          {t.smtp.tabRelays} ({relays.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('inbound_queue')}
-          className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
-            subTab === 'inbound_queue'
-              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-          }`}
-        >
-          {t.smtp.tabInboundQueue}
-          {pendingQueueCount > 0 ? ` · ${pendingQueueCount}` : ''}
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('alerts')}
-          className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
-            subTab === 'alerts'
-              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-          }`}
-        >
-          {t.smtp.tabAlerts}
-          {unackAlertCount > 0 ? ` · ${unackAlertCount}` : ''}
-        </button>
+      {/* Scope switcher for admins + admin sub-tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {!isPersonal ? (
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => setSubTab('relays')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                subTab === 'relays'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              {t.smtp.tabRelays} ({relays.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('inbound_queue')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                subTab === 'inbound_queue'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              {t.smtp.tabInboundQueue}
+              {pendingQueueCount > 0 ? ` · ${pendingQueueCount}` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('alerts')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                subTab === 'alerts'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              {t.smtp.tabAlerts}
+              {unackAlertCount > 0 ? ` · ${unackAlertCount}` : ''}
+            </button>
+          </div>
+        ) : (
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            {t.smtp.tabRelays} ({relays.length})
+          </div>
+        )}
+
+        {isAdmin && onScopeChange && (
+          <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+            {(['system', 'personal'] as const).map((sc) => (
+              <button
+                key={sc}
+                type="button"
+                onClick={() => onScopeChange(sc)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  scope === sc
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+              >
+                {sc === 'system' ? t.smtp.scopeSystem : t.smtp.scopePersonal}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
+
+      {/* System SMTP relay pool access indicator for personal mode */}
+      {isPersonal && systemSmtpAccess && (
+        <div
+          className={`flex items-start gap-2.5 rounded-lg border px-4 py-3 text-xs ${
+            systemSmtpAccess.allowed
+              ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200'
+              : 'border-amber-200 bg-amber-50/70 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200'
+          }`}
+        >
+          {systemSmtpAccess.allowed ? (
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          ) : (
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          )}
+          <div>
+            <div className="font-semibold">
+              {systemSmtpAccess.allowed ? t.smtp.sysPoolAllowed : t.smtp.sysPoolDenied}
+            </div>
+            {systemSmtpAccess.allowed && (
+              <div className="mt-0.5 text-[11px] opacity-85">
+                {isEn
+                  ? `Fallback active: ${systemSmtpAccess.healthyRelayCount}/${systemSmtpAccess.totalRelayCount} healthy system relay(s) available if your personal pool is empty or exhausted.`
+                  : `当您未配置个人中继或个人中继不可用时，将自动回退至系统中继池（当前健康节点：${systemSmtpAccess.healthyRelayCount}/${systemSmtpAccess.totalRelayCount}）。`}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* TAB 1: Relays & Routing Strategy */}
       {subTab === 'relays' && (
@@ -698,6 +826,18 @@ export function SmtpPoolView({
           </section>
 
           <div className="space-y-4">
+            {relays.length === 0 && (
+              <div className="rounded-lg border border-dashed border-slate-300 bg-white px-6 py-10 text-center dark:border-slate-700 dark:bg-slate-900">
+                <Mail className="mx-auto h-6 w-6 text-slate-400" />
+                <p className="mt-2 text-xs text-slate-600 dark:text-slate-400">
+                  {isPersonal
+                    ? isEn
+                      ? 'No personal SMTP relays yet. Add your own Brevo, Resend, MailerSend, SES, or custom SMTP server above.'
+                      : '暂未配置个人 SMTP 中继节点，点击右上角「新增中继」即可添加您自己的 Brevo、Resend、SES 或自建 SMTP 服务。'
+                    : t.common.noData}
+                </p>
+              </div>
+            )}
             {relays.map((relay) => {
               const dailyPct = relay.dailyLimit > 0 ? Math.min(100, Math.round((relay.usedToday / relay.dailyLimit) * 100)) : 0;
               const monthlyPct =
@@ -771,6 +911,20 @@ export function SmtpPoolView({
                         <Send className="h-3 w-3" />
                         {t.common.test}
                       </button>
+                      {simMode && !isPersonal && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleFault(relay)}
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
+                            relay.simulatedFailure
+                              ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                              : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                          }`}
+                        >
+                          <Zap className="h-3 w-3" />
+                          {relay.simulatedFailure ? t.smtp.recoverFault : t.smtp.simulateFault}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => openScheduleEditor(relay)}
@@ -1006,36 +1160,36 @@ export function SmtpPoolView({
             {/* Live Multi-Pool Sender Rewrite Previewer */}
             <section className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-6 dark:border-slate-800 dark:bg-slate-900">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {isEn ? 'Live Multi-Pool Sender Rewrite Preview' : '多投递池发件人重写实时预览'}
+                {isEn ? 'Live Multi-Pool Sender Rewrite Simulator' : '多投递池发件人重写实时预览'}
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 {isEn
-                  ? 'Preview how any client From address is rewritten across Brevo, MailerSend, and Resend under the selected policy.'
+                  ? 'Test how any client From address is rewritten across Brevo, MailerSend, and Resend under the selected policy.'
                   : '输入任意第三方客户端的原始发件人，实时查看路由至不同中继池时的 Envelope-From、Header From 与 Reply-To。'}
               </p>
 
               <div className="mt-4 grid gap-3 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="preview-from-email" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  <label htmlFor="sim-from-email" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
                     {isEn ? 'Client Original From' : '客户端原始 From 邮箱'}
                   </label>
                   <input
-                    id="preview-from-email"
+                    id="sim-from-email"
                     type="text"
-                    value={previewClientFrom}
-                    onChange={(e) => setPreviewClientFrom(e.target.value)}
+                    value={simClientFrom}
+                    onChange={(e) => setSimClientFrom(e.target.value)}
                     className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
                 <div>
-                  <label htmlFor="preview-from-name" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  <label htmlFor="sim-from-name" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
                     {isEn ? 'Client Display Name' : '客户端发件人显示名'}
                   </label>
                   <input
-                    id="preview-from-name"
+                    id="sim-from-name"
                     type="text"
-                    value={previewClientFromName}
-                    onChange={(e) => setPreviewClientFromName(e.target.value)}
+                    value={simClientFromName}
+                    onChange={(e) => setSimClientFromName(e.target.value)}
                     className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
@@ -1051,8 +1205,8 @@ export function SmtpPoolView({
                     key={ex.from}
                     type="button"
                     onClick={() => {
-                      setPreviewClientFrom(ex.from);
-                      setPreviewClientFromName(ex.name);
+                      setSimClientFrom(ex.from);
+                      setSimClientFromName(ex.name);
                     }}
                     className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
                   >
@@ -1064,8 +1218,8 @@ export function SmtpPoolView({
               <div className="mt-4 space-y-2.5">
                 {relays.map((relay) => {
                   const preview = resolveSenderRewrite({
-                    clientFrom: previewClientFrom.trim() || 'client@internal.local',
-                    clientFromName: previewClientFromName.trim() || undefined,
+                    clientFrom: simClientFrom.trim() || 'client@internal.local',
+                    clientFromName: simClientFromName.trim() || undefined,
                     relay,
                     poolMode: inRewriteMode,
                   });
@@ -1120,6 +1274,15 @@ export function SmtpPoolView({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={enqueueingSample}
+                  onClick={handleEnqueueSample}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <Mail className="h-3.5 w-3.5" />
+                  {isEn ? 'Enqueue Sample Mail' : '模拟入队一封邮件'}
+                </button>
                 <button
                   type="button"
                   disabled={drainingQueue || pendingQueueCount === 0}
@@ -1507,8 +1670,8 @@ export function SmtpPoolView({
             {alerts.length === 0 ? (
               <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
                 {isEn
-                  ? 'No relay incidents recorded. Click "Send Test Alert" to verify the admin notification pipeline.'
-                  : '暂无中继池异常告警。您可以点击左侧「发送测试告警」验证管理员告警链路。'}
+                  ? 'No relay incidents recorded. Inject a fault or click "Send Test Alert" to verify the admin pipeline.'
+                  : '暂无中继池异常告警。您可以点击左侧「发送测试告警」或在节点列表「模拟故障」验证告警链路。'}
               </div>
             ) : (
               <div className="mt-4 divide-y divide-slate-100 dark:divide-slate-800">

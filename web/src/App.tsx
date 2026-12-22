@@ -6,12 +6,10 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
-  Moon,
   Send,
   Server,
   Settings,
   Store,
-  Sun,
   Terminal,
   Users,
   Workflow,
@@ -31,6 +29,7 @@ import type {
   SmtpRelay,
   SmtpRoutingStrategy,
   SystemConfig,
+  SystemSmtpAccess,
   ThemeMode,
   ToastItem,
   ToastType,
@@ -43,6 +42,7 @@ import { getDict, LOCALE_LABELS } from './lib/i18n';
 import { dismissToastById, enqueueToast } from './lib/toastQueue';
 import { apiRequest, setAuthToken } from './lib/api';
 import { ToastContainer } from './components/ToastContainer';
+import { ThemeSelector } from './components/ThemeSelector';
 import { SetupWizard } from './components/SetupWizard';
 import { LandingView } from './components/LandingView';
 import { LoginView } from './components/LoginView';
@@ -77,8 +77,8 @@ export default function App() {
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = typeof window !== 'undefined' ? window.localStorage.getItem('notify_theme') : null;
-    if (saved === 'dark' || saved === 'light') return saved;
-    return 'light';
+    if (saved === 'dark' || saved === 'light' || saved === 'system') return saved;
+    return 'system';
   });
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -109,28 +109,36 @@ export default function App() {
   const [system, setSystem] = useState<SystemConfig | null>(null);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
   const [sendingQuick, setSendingQuick] = useState(false);
+  const [channelScope, setChannelScope] = useState<'system' | 'personal'>('system');
+  const [smtpScope, setSmtpScope] = useState<'system' | 'personal'>('system');
+  const [systemSmtpAccess, setSystemSmtpAccess] = useState<SystemSmtpAccess | null>(null);
 
   const t = getDict(locale);
   const isAdmin = currentUser?.role === 'super_admin' || currentUser?.role === 'admin';
 
   useEffect(() => {
     const root = document.documentElement;
-    if (theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+
+    const applyTheme = () => {
+      const isDark = theme === 'dark' || (theme === 'system' && media.matches);
+      root.classList.toggle('dark', isDark);
+    };
+
+    applyTheme();
     window.localStorage.setItem('notify_theme', theme);
+
+    if (theme === 'system') {
+      media.addEventListener('change', applyTheme);
+      return () => media.removeEventListener('change', applyTheme);
+    }
+    return undefined;
   }, [theme]);
 
   useEffect(() => {
     document.documentElement.lang = locale;
     window.localStorage.setItem('notify_locale', locale);
   }, [locale]);
-
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  }, []);
 
   const notify = useCallback((type: ToastType, message: string, detail?: string) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -161,74 +169,116 @@ export default function App() {
     };
   }, [notify]);
 
-  const refreshWorkspace = useCallback(async (roleOverride?: UserAccount['role']) => {
-    let effectiveRole = roleOverride;
-    try {
-      const portalRes = await apiRequest<UserPortalPayload>('/api/me/portal');
-      setPortal(portalRes);
-      effectiveRole = roleOverride || portalRes.user.role;
-    } catch {
-      // Continue loading admin endpoints even if portal endpoint returns an error
-    }
-    try {
-      const autoRes = await apiRequest<AutomationOverviewPayload>('/api/automation/overview');
-      setAutomation(autoRes);
-    } catch {
-      // Allow workspace to render even if automation endpoint fails temporarily
-    }
+  const refreshWorkspace = useCallback(
+    async (
+      roleOverride?: UserAccount['role'],
+      scopeOverrides?: { channelScope?: 'system' | 'personal'; smtpScope?: 'system' | 'personal' }
+    ) => {
+      let effectiveRole = roleOverride;
+      try {
+        const portalRes = await apiRequest<UserPortalPayload>('/api/me/portal');
+        setPortal(portalRes);
+        if (portalRes.systemSmtpAccess) setSystemSmtpAccess(portalRes.systemSmtpAccess);
+        effectiveRole = roleOverride || portalRes.user.role;
+      } catch {
+        // Continue loading admin endpoints even if portal endpoint returns an error
+      }
+      try {
+        const autoRes = await apiRequest<AutomationOverviewPayload>('/api/automation/overview');
+        setAutomation(autoRes);
+      } catch {
+        // Allow workspace to render even if automation endpoint fails temporarily
+      }
 
-    const isEffectiveAdmin = effectiveRole === 'super_admin' || effectiveRole === 'admin';
+      const isEffectiveAdmin = effectiveRole === 'super_admin' || effectiveRole === 'admin';
+      const activeChScope = isEffectiveAdmin ? scopeOverrides?.channelScope ?? channelScope : 'personal';
+      const activeSmtpScope = isEffectiveAdmin ? scopeOverrides?.smtpScope ?? smtpScope : 'personal';
 
-    if (!isEffectiveAdmin) {
-      const logRes = await apiRequest<{ logs: DeliveryLog[] }>('/api/logs');
-      setLogs(Array.isArray(logRes.logs) ? logRes.logs : []);
-      return;
-    }
+      if (!isEffectiveAdmin) {
+        const memberResults = await Promise.allSettled([
+          apiRequest<{ channels: NotificationChannel[] }>('/api/channels?scope=personal'),
+          apiRequest<{
+            strategy: SmtpRoutingStrategy;
+            relays: SmtpRelay[];
+            systemSmtpAccess?: SystemSmtpAccess;
+          }>('/api/smtp?scope=personal'),
+          apiRequest<{ logs: DeliveryLog[] }>('/api/logs'),
+        ]);
+        if (memberResults[0].status === 'fulfilled') {
+          setChannels(Array.isArray(memberResults[0].value.channels) ? memberResults[0].value.channels : []);
+        }
+        if (memberResults[1].status === 'fulfilled') {
+          const smtpRes = memberResults[1].value;
+          setSmtpStrategy(smtpRes.strategy || 'failover');
+          setRelays(Array.isArray(smtpRes.relays) ? smtpRes.relays : []);
+          if (smtpRes.systemSmtpAccess) setSystemSmtpAccess(smtpRes.systemSmtpAccess);
+          setSmtpQueue([]);
+          setRelayAlerts([]);
+        }
+        if (memberResults[2].status === 'fulfilled') {
+          setLogs(Array.isArray(memberResults[2].value.logs) ? memberResults[2].value.logs : []);
+        }
+        return;
+      }
 
-    const results = await Promise.allSettled([
-      apiRequest<DashboardSummary>('/api/dashboard'),
-      apiRequest<{ channels: NotificationChannel[] }>('/api/channels'),
-      apiRequest<{
-        strategy: SmtpRoutingStrategy;
-        relays: SmtpRelay[];
-        inboundConfig?: SmtpInboundConfig;
-        alertPolicy?: RelayAlertPolicy;
-        alerts?: RelayIncidentAlert[];
-        queue?: SmtpQueueItem[];
-      }>('/api/smtp'),
-      apiRequest<{ groups: UserGroup[] }>('/api/groups'),
-      apiRequest<{ users: UserAccount[] }>('/api/users'),
-      apiRequest<{ logs: DeliveryLog[] }>('/api/logs'),
-      apiRequest<{ system: SystemConfig; backups: BackupRecord[] }>('/api/system'),
-    ]);
+      const results = await Promise.allSettled([
+        apiRequest<DashboardSummary>('/api/dashboard'),
+        apiRequest<{ channels: NotificationChannel[] }>(`/api/channels?scope=${activeChScope}`),
+        apiRequest<{
+          strategy: SmtpRoutingStrategy;
+          relays: SmtpRelay[];
+          inboundConfig?: SmtpInboundConfig;
+          alertPolicy?: RelayAlertPolicy;
+          alerts?: RelayIncidentAlert[];
+          queue?: SmtpQueueItem[];
+          systemSmtpAccess?: SystemSmtpAccess;
+        }>(`/api/smtp?scope=${activeSmtpScope}`),
+        apiRequest<{ groups: UserGroup[] }>('/api/groups'),
+        apiRequest<{ users: UserAccount[] }>('/api/users'),
+        apiRequest<{ logs: DeliveryLog[] }>('/api/logs'),
+        apiRequest<{ system: SystemConfig; backups: BackupRecord[] }>('/api/system'),
+      ]);
 
-    if (results[0].status === 'fulfilled') setSummary(results[0].value);
-    if (results[1].status === 'fulfilled') {
-      setChannels(Array.isArray(results[1].value.channels) ? results[1].value.channels : []);
-    }
-    if (results[2].status === 'fulfilled') {
-      const smtpRes = results[2].value;
-      setSmtpStrategy(smtpRes.strategy || 'failover');
-      setRelays(Array.isArray(smtpRes.relays) ? smtpRes.relays : []);
-      if (smtpRes.inboundConfig) setSmtpInboundConfig(smtpRes.inboundConfig);
-      if (smtpRes.alertPolicy) setRelayAlertPolicy(smtpRes.alertPolicy);
-      setRelayAlerts(Array.isArray(smtpRes.alerts) ? smtpRes.alerts : []);
-      setSmtpQueue(Array.isArray(smtpRes.queue) ? smtpRes.queue : []);
-    }
-    if (results[3].status === 'fulfilled') {
-      setGroups(Array.isArray(results[3].value.groups) ? results[3].value.groups : []);
-    }
-    if (results[4].status === 'fulfilled') {
-      setUsers(Array.isArray(results[4].value.users) ? results[4].value.users : []);
-    }
-    if (results[5].status === 'fulfilled') {
-      setLogs(Array.isArray(results[5].value.logs) ? results[5].value.logs : []);
-    }
-    if (results[6].status === 'fulfilled') {
-      if (results[6].value.system) setSystem(results[6].value.system);
-      setBackups(Array.isArray(results[6].value.backups) ? results[6].value.backups : []);
-    }
-  }, []);
+      if (results[0].status === 'fulfilled') setSummary(results[0].value);
+      if (results[1].status === 'fulfilled') {
+        setChannels(Array.isArray(results[1].value.channels) ? results[1].value.channels : []);
+      }
+      if (results[2].status === 'fulfilled') {
+        const smtpRes = results[2].value;
+        setSmtpStrategy(smtpRes.strategy || 'failover');
+        setRelays(Array.isArray(smtpRes.relays) ? smtpRes.relays : []);
+        if (smtpRes.inboundConfig) setSmtpInboundConfig(smtpRes.inboundConfig);
+        if (smtpRes.alertPolicy) setRelayAlertPolicy(smtpRes.alertPolicy);
+        if (smtpRes.systemSmtpAccess) setSystemSmtpAccess(smtpRes.systemSmtpAccess);
+        setRelayAlerts(Array.isArray(smtpRes.alerts) ? smtpRes.alerts : []);
+        setSmtpQueue(Array.isArray(smtpRes.queue) ? smtpRes.queue : []);
+      }
+      if (results[3].status === 'fulfilled') {
+        setGroups(Array.isArray(results[3].value.groups) ? results[3].value.groups : []);
+      }
+      if (results[4].status === 'fulfilled') {
+        setUsers(Array.isArray(results[4].value.users) ? results[4].value.users : []);
+      }
+      if (results[5].status === 'fulfilled') {
+        setLogs(Array.isArray(results[5].value.logs) ? results[5].value.logs : []);
+      }
+      if (results[6].status === 'fulfilled') {
+        if (results[6].value.system) setSystem(results[6].value.system);
+        setBackups(Array.isArray(results[6].value.backups) ? results[6].value.backups : []);
+      }
+    },
+    [channelScope, smtpScope]
+  );
+
+  const handleChannelScopeChange = (nextScope: 'system' | 'personal') => {
+    setChannelScope(nextScope);
+    void refreshWorkspace(currentUser?.role, { channelScope: nextScope });
+  };
+
+  const handleSmtpScopeChange = (nextScope: 'system' | 'personal') => {
+    setSmtpScope(nextScope);
+    void refreshWorkspace(currentUser?.role, { smtpScope: nextScope });
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -305,9 +355,16 @@ export default function App() {
     setAutomation(null);
     setPreselectedService(null);
     setInitialPendingOAuth(null);
+    setMobileMenuOpen(false);
     setPublicView('landing');
     setActiveTab('dashboard');
-    notify('info', 'Signed out');
+    setChannelScope('system');
+    setSmtpScope('system');
+    setSystemSmtpAccess(null);
+    if (typeof window !== 'undefined' && (window.location.search || window.location.pathname !== '/')) {
+      window.history.replaceState({}, '', '/');
+    }
+    notify('info', t.common.logoutHome);
     if (sloUrl && window.top === window.self) {
       window.location.assign(sloUrl);
     }
@@ -355,7 +412,7 @@ export default function App() {
           locale={locale}
           setLocale={setLocale}
           theme={theme}
-          toggleTheme={toggleTheme}
+          setTheme={setTheme}
           defaultIssuerUrl={defaultIssuerUrl}
           onNotify={notify}
           onComplete={handleAuthenticated}
@@ -373,7 +430,7 @@ export default function App() {
             locale={locale}
             setLocale={setLocale}
             theme={theme}
-            toggleTheme={toggleTheme}
+            setTheme={setTheme}
             onOpenLogin={() => setPublicView('login')}
             onNotify={notify}
           />
@@ -382,7 +439,7 @@ export default function App() {
             locale={locale}
             setLocale={setLocale}
             theme={theme}
-            toggleTheme={toggleTheme}
+            setTheme={setTheme}
             initialPendingOAuth={initialPendingOAuth}
             onNotify={notify}
             onAuthenticated={handleAuthenticated}
@@ -410,6 +467,8 @@ export default function App() {
         { id: 'portal', label: t.nav.portal, icon: Send },
         { id: 'applets', label: t.nav.applets, icon: Workflow },
         { id: 'services', label: t.nav.services, icon: Store },
+        { id: 'channels', label: t.nav.myChannels, icon: Bell },
+        { id: 'smtp', label: t.nav.mySmtp, icon: Server },
         { id: 'playground', label: t.nav.playground, icon: Terminal },
         { id: 'logs', label: t.nav.logs, icon: FileText },
       ];
@@ -511,7 +570,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <select
               aria-label="Select language"
               value={locale}
@@ -525,13 +584,17 @@ export default function App() {
               ))}
             </select>
 
+            <ThemeSelector theme={theme} setTheme={setTheme} locale={locale} compact />
+
             <button
               type="button"
-              onClick={toggleTheme}
-              aria-label={theme === 'dark' ? t.common.themeLight : t.common.themeDark}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              onClick={handleLogout}
+              title={t.common.logout}
+              aria-label={t.common.logout}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-rose-800 dark:hover:bg-rose-950/60 dark:hover:text-rose-300"
             >
-              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline">{t.common.logout}</span>
             </button>
           </div>
         </header>
@@ -577,10 +640,18 @@ export default function App() {
               sendingQuick={sendingQuick}
             />
           )}
-          {activeTab === 'channels' && isAdmin && (
-            <ChannelsView locale={locale} channels={channels} onRefresh={refreshWorkspace} onNotify={notify} />
+          {activeTab === 'channels' && (
+            <ChannelsView
+              locale={locale}
+              channels={channels}
+              isAdmin={isAdmin}
+              scope={isAdmin ? channelScope : 'personal'}
+              onScopeChange={isAdmin ? handleChannelScopeChange : undefined}
+              onRefresh={refreshWorkspace}
+              onNotify={notify}
+            />
           )}
-          {activeTab === 'smtp' && isAdmin && (
+          {activeTab === 'smtp' && (
             <SmtpPoolView
               locale={locale}
               strategy={smtpStrategy}
@@ -589,6 +660,11 @@ export default function App() {
               alertPolicy={relayAlertPolicy}
               alerts={relayAlerts}
               queue={smtpQueue}
+              simMode={false}
+              isAdmin={isAdmin}
+              scope={isAdmin ? smtpScope : 'personal'}
+              onScopeChange={isAdmin ? handleSmtpScopeChange : undefined}
+              systemSmtpAccess={systemSmtpAccess}
               onRefresh={refreshWorkspace}
               onNotify={notify}
             />

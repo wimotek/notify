@@ -1,7 +1,7 @@
 import type { GroupApplicationQuota, SystemPresetBinding } from './automation';
 
 export type Locale = 'zh-CN' | 'en-US' | 'ja-JP';
-export type ThemeMode = 'light' | 'dark';
+export type ThemeMode = 'system' | 'light' | 'dark';
 
 export type ChannelType =
   | 'smtp'
@@ -37,6 +37,7 @@ export interface SenderRewriteResult {
 
 export interface SmtpRelay {
   id: string;
+  ownerUserId?: string; // undefined = system relay pool; set = personal user relay pool
   name: string;
   provider: 'brevo' | 'mailersend' | 'resend' | 'ses' | 'custom';
   host: string;
@@ -166,6 +167,7 @@ export interface SmtpQueueItem {
 
 export interface NotificationChannel {
   id: string;
+  ownerUserId?: string; // undefined = system channel; set = user's personal channel
   name: string;
   type: ChannelType;
   enabled: boolean;
@@ -206,12 +208,49 @@ export interface OAuthIdentity {
   linkedAt: string;
 }
 
+export interface OAuthTestCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface OAuthTestResult {
+  ok: boolean;
+  testedAt: string;
+  mode: 'link_probe' | 'popup_live';
+  issuerResolved?: string;
+  authorizationEndpoint?: string;
+  tokenEndpoint?: string;
+  userinfoEndpoint?: string;
+  jwksUri?: string;
+  latencyMs?: number;
+  checks: OAuthTestCheck[];
+  error?: string;
+}
+
 export interface OAuthConfig {
   issuer: string; // OAUTH_ISSUER
   clientId: string; // OAUTH_CLIENT_ID
   hasClientSecret: boolean; // OAUTH_CLIENT_SECRET (never exposed raw to browser)
   redirectUri: string; // OAUTH_REDIRECT_URI
   allowNewUserRegistration: boolean; // Default: true
+  enabled: boolean; // Officially enabled ONLY after passing Link Test
+  verified: boolean; // True when current saved config passed Link Test
+  configFingerprint?: string;
+  lastTestedAt?: string;
+  lastTestResult?: OAuthTestResult;
+}
+
+export interface TurnstileConfig {
+  enabled: boolean;
+  siteKey: string;
+  hasSecretKey: boolean; // TURNSTILE_SECRET_KEY (never exposed raw to browser)
+}
+
+export interface SystemSmtpAccess {
+  allowed: boolean;
+  healthyRelayCount: number;
+  totalRelayCount: number;
 }
 
 export interface PendingOAuthProfile {
@@ -257,6 +296,8 @@ export interface UserAccount {
   deleteProtected?: boolean;
   oidcProvider?: 'local' | 'wimotek' | 'github' | 'google' | 'wecom';
   hasLocalPassword: boolean;
+  allowSystemSmtpPool?: boolean; // Admin-controlled permission to fall back to system SMTP relay pool
+  personalSmtpStrategy?: SmtpRoutingStrategy;
   oauthIdentities: OAuthIdentity[];
   lastLoginAt?: string;
   createdAt: string;
@@ -323,6 +364,7 @@ export interface SystemConfig {
   issuerUrl: string;
   oidcEnabled: boolean;
   oauth: OAuthConfig;
+  turnstile: TurnstileConfig;
   socialProviders: {
     github: boolean;
     google: boolean;
@@ -415,6 +457,7 @@ export interface UserPortalPayload {
     vapidSubject: string;
     subscriptions: WebPushSubscriptionRecord[];
   };
+  systemSmtpAccess?: SystemSmtpAccess;
   recentLogs: DeliveryLog[];
   recentQueue: SmtpQueueItem[];
 }

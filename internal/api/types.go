@@ -29,14 +29,20 @@ type BootstrapConfig struct {
 	SMTPStrategy        string            `json:"smtpStrategy"`
 	SMTPInbound         SMTPInboundConfig `json:"smtpInbound"`
 	RelayAlertPolicy    RelayAlertPolicy  `json:"relayAlertPolicy"`
-	OAuthIssuer         string            `json:"oauthIssuer"`
-	OAuthClientID       string            `json:"oauthClientId"`
-	OAuthClientSecret   string            `json:"oauthClientSecret,omitempty"`
-	OAuthRedirectURI    string            `json:"oauthRedirectUri"`
-	AllowNewUserReg     bool              `json:"allowNewUserRegistration"`
-	VAPIDSubject        string            `json:"vapidSubject,omitempty"`
-	VAPIDPublicKey      string            `json:"vapidPublicKey,omitempty"`
-	VAPIDPrivateKey     string            `json:"vapidPrivateKey,omitempty"`
+	OAuthIssuer         string           `json:"oauthIssuer"`
+	OAuthClientID       string           `json:"oauthClientId"`
+	OAuthClientSecret   string           `json:"oauthClientSecret,omitempty"`
+	OAuthRedirectURI    string           `json:"oauthRedirectUri"`
+	OAuthVerified       bool             `json:"oauthVerified"`
+	OAuthEnabled        bool             `json:"oauthEnabled"`
+	OAuthLastTestResult *OAuthTestResult `json:"oauthLastTestResult,omitempty"`
+	AllowNewUserReg     bool             `json:"allowNewUserRegistration"`
+	TurnstileEnabled    bool             `json:"turnstileEnabled"`
+	TurnstileSiteKey    string           `json:"turnstileSiteKey,omitempty"`
+	TurnstileSecretKey  string           `json:"turnstileSecretKey,omitempty"`
+	VAPIDSubject        string           `json:"vapidSubject,omitempty"`
+	VAPIDPublicKey      string           `json:"vapidPublicKey,omitempty"`
+	VAPIDPrivateKey     string           `json:"vapidPrivateKey,omitempty"`
 }
 
 type SMTPInboundConfig struct {
@@ -129,12 +135,47 @@ type WebPushSubscriptionDTO struct {
 	LastError     string `json:"lastError,omitempty"`
 }
 
+type OAuthTestCheck struct {
+	Name   string `json:"name"`
+	Ok     bool   `json:"ok"`
+	Detail string `json:"detail"`
+}
+
+type OAuthTestResult struct {
+	Ok                    bool             `json:"ok"`
+	TestedAt              string           `json:"testedAt"`
+	Mode                  string           `json:"mode"`
+	IssuerResolved        string           `json:"issuerResolved,omitempty"`
+	AuthorizationEndpoint string           `json:"authorizationEndpoint,omitempty"`
+	TokenEndpoint         string           `json:"tokenEndpoint,omitempty"`
+	UserinfoEndpoint      string           `json:"userinfoEndpoint,omitempty"`
+	JWKSURI               string           `json:"jwksUri,omitempty"`
+	LatencyMs             int64            `json:"latencyMs,omitempty"`
+	Checks                []OAuthTestCheck `json:"checks"`
+	Error                 string           `json:"error,omitempty"`
+}
+
 type OAuthConfigDTO struct {
-	Issuer                   string `json:"issuer"`
-	ClientID                 string `json:"clientId"`
-	HasClientSecret          bool   `json:"hasClientSecret"`
-	RedirectURI              string `json:"redirectUri"`
-	AllowNewUserRegistration bool   `json:"allowNewUserRegistration"`
+	Issuer                   string           `json:"issuer"`
+	ClientID                 string           `json:"clientId"`
+	HasClientSecret          bool             `json:"hasClientSecret"`
+	RedirectURI              string           `json:"redirectUri"`
+	AllowNewUserRegistration bool             `json:"allowNewUserRegistration"`
+	Verified                 bool             `json:"verified"`
+	Enabled                  bool             `json:"enabled"`
+	LastTestResult           *OAuthTestResult `json:"lastTestResult,omitempty"`
+}
+
+type TurnstileConfigDTO struct {
+	Enabled      bool   `json:"enabled"`
+	SiteKey      string `json:"siteKey"`
+	HasSecretKey bool   `json:"hasSecretKey"`
+}
+
+type SystemSMTPAccess struct {
+	Allowed           bool `json:"allowed"`
+	HealthyRelayCount int  `json:"healthyRelayCount"`
+	TotalRelayCount   int  `json:"totalRelayCount"`
 }
 
 type SocialProvidersDTO struct {
@@ -162,6 +203,7 @@ type SystemConfigDTO struct {
 	IssuerURL           string             `json:"issuerUrl"`
 	OIDCEnabled         bool               `json:"oidcEnabled"`
 	OAuth               OAuthConfigDTO     `json:"oauth"`
+	Turnstile           TurnstileConfigDTO `json:"turnstile"`
 	SocialProviders     SocialProvidersDTO `json:"socialProviders"`
 	TLSMode             string             `json:"tlsMode"`
 	TLSCertSubject      string             `json:"tlsCertSubject"`
@@ -214,6 +256,8 @@ type StoredUser struct {
 	PreferredChannels      []string                  `json:"preferredChannels"`
 	RoutingRules           []NotificationRoutingRule `json:"routingRules,omitempty"`
 	PersonalChannelTargets map[string]string         `json:"personalChannelTargets,omitempty"`
+	AllowSystemSMTPPool    bool                      `json:"allowSystemSmtpPool"`
+	PersonalSMTPStrategy   string                    `json:"personalSmtpStrategy,omitempty"`
 	APIKeyPrefix           string                    `json:"apiKeyPrefix"`
 	APIKeyMasked           string                    `json:"apiKeyMasked"`
 	APIKeyHash             string                    `json:"apiKeyHash"`
@@ -256,6 +300,8 @@ type UserAccountDTO struct {
 	PreferredChannels       []string                  `json:"preferredChannels"`
 	RoutingRules            []NotificationRoutingRule `json:"routingRules"`
 	PersonalChannelTargets  map[string]string         `json:"personalChannelTargets,omitempty"`
+	AllowSystemSMTPPool     bool                      `json:"allowSystemSmtpPool"`
+	PersonalSMTPStrategy    string                    `json:"personalSmtpStrategy,omitempty"`
 	APIKeyPrefix            string                    `json:"apiKeyPrefix"`
 	APIKeyMasked            string                    `json:"apiKeyMasked"`
 	APIKeyCreatedAt         string                    `json:"apiKeyCreatedAt,omitempty"`
@@ -303,6 +349,7 @@ type UserGroup struct {
 
 type StoredChannel struct {
 	ID           string            `json:"id"`
+	OwnerUserID  string            `json:"ownerUserId,omitempty"`
 	Name         string            `json:"name"`
 	Type         string            `json:"type"`
 	Enabled      bool              `json:"enabled"`
@@ -317,6 +364,7 @@ type StoredChannel struct {
 
 type ChannelDTO struct {
 	ID           string            `json:"id"`
+	OwnerUserID  string            `json:"ownerUserId,omitempty"`
 	Name         string            `json:"name"`
 	Type         string            `json:"type"`
 	Enabled      bool              `json:"enabled"`
@@ -331,6 +379,7 @@ type ChannelDTO struct {
 
 type StoredSMTPRelay struct {
 	ID                    string   `json:"id"`
+	OwnerUserID           string   `json:"ownerUserId,omitempty"`
 	Name                  string   `json:"name"`
 	Provider              string   `json:"provider"`
 	Host                  string   `json:"host"`
@@ -365,6 +414,7 @@ type StoredSMTPRelay struct {
 
 type SMTPRelayDTO struct {
 	ID                    string   `json:"id"`
+	OwnerUserID           string   `json:"ownerUserId,omitempty"`
 	Name                  string   `json:"name"`
 	Provider              string   `json:"provider"`
 	Host                  string   `json:"host"`
@@ -496,7 +546,13 @@ type pendingOAuthState struct {
 	NonceHash    string
 	CodeVerifier string
 	ReturnTo     string
+	IsTest       bool
 	ExpiresAt    time.Time
+}
+
+type loginAttemptBucket struct {
+	Count   int
+	ResetAt time.Time
 }
 
 type pendingOAuthBind struct {

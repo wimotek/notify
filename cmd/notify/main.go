@@ -216,6 +216,8 @@ func main() {
 		OAuthClientSecret:   os.Getenv("OAUTH_CLIENT_SECRET"),
 		OAuthRedirectURI:    strings.TrimSpace(os.Getenv("OAUTH_REDIRECT_URI")),
 		AllowNewUserReg:     true,
+		TurnstileSiteKey:    strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY")),
+		TurnstileSecretKey:  strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY")),
 		VAPIDSubject:        envOr("VAPID_SUBJECT", "mailto:admin@notify.local"),
 		VAPIDPublicKey:      strings.TrimSpace(os.Getenv("VAPID_PUBLIC_KEY")),
 		VAPIDPrivateKey:     strings.TrimSpace(os.Getenv("VAPID_PRIVATE_KEY")),

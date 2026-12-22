@@ -75,6 +75,11 @@ export function UsersGroupsView({
   const [gMonthly, setGMonthly] = useState('30000');
   const [gRate, setGRate] = useState('40');
   const [gChannels, setGChannels] = useState<ChannelType[]>(['smtp', 'wecom', 'webhook', 'webpush']);
+  const [gMaxApps, setGMaxApps] = useState('25');
+  const [gMaxServices, setGMaxServices] = useState('10');
+  const [gAppDaily, setGAppDaily] = useState('500');
+  const [gAppMonthly, setGAppMonthly] = useState('10000');
+  const [gAppAiMonthly, setGAppAiMonthly] = useState('500');
   const [gLocked, setGLocked] = useState(false);
   const [gError, setGError] = useState<string | null>(null);
 
@@ -89,6 +94,7 @@ export function UsersGroupsView({
   const [uGroupId, setUGroupId] = useState(groups[0]?.id || 'grp_starter');
   const [uStatus, setUStatus] = useState<'active' | 'locked'>('active');
   const [uDeleteProtected, setUDeleteProtected] = useState(false);
+  const [uAllowSystemSmtpPool, setUAllowSystemSmtpPool] = useState(false);
   const [uError, setUError] = useState<string | null>(null);
 
   // Delete confirmation modals
@@ -133,6 +139,11 @@ export function UsersGroupsView({
     setGMonthly('30000');
     setGRate('40');
     setGChannels(['smtp', 'wecom', 'webhook', 'webpush']);
+    setGMaxApps('25');
+    setGMaxServices('10');
+    setGAppDaily('500');
+    setGAppMonthly('10000');
+    setGAppAiMonthly('500');
     setGLocked(false);
     setGError(null);
     setGroupModal(true);
@@ -146,6 +157,11 @@ export function UsersGroupsView({
     setGMonthly(String(g.monthlyQuota));
     setGRate(String(g.rateLimitPerMin));
     setGChannels([...g.allowedChannels]);
+    setGMaxApps(String(g.appQuota?.maxAppsPerUser ?? 25));
+    setGMaxServices(String(g.appQuota?.maxCustomServicesPerUser ?? 10));
+    setGAppDaily(String(g.appQuota?.defaultAppDailyLimit ?? 500));
+    setGAppMonthly(String(g.appQuota?.defaultAppMonthlyLimit ?? 10000));
+    setGAppAiMonthly(String(g.appQuota?.monthlyAiStepsPerUser ?? 500));
     setGLocked(Boolean(g.locked));
     setGError(null);
     setGroupModal(true);
@@ -169,6 +185,13 @@ export function UsersGroupsView({
       monthlyQuota: Math.max(0, Number(gMonthly) || 0),
       rateLimitPerMin: Math.max(1, Number(gRate) || 30),
       allowedChannels: gChannels,
+      appQuota: {
+        maxAppsPerUser: Math.max(1, Number(gMaxApps) || 10),
+        maxCustomServicesPerUser: Math.max(0, Number(gMaxServices) || 5),
+        defaultAppDailyLimit: Math.max(0, Number(gAppDaily) || 200),
+        defaultAppMonthlyLimit: Math.max(0, Number(gAppMonthly) || 4000),
+        monthlyAiStepsPerUser: Math.max(0, Number(gAppAiMonthly) || 100),
+      },
       locked: gLocked,
     };
     try {
@@ -232,6 +255,7 @@ export function UsersGroupsView({
     setUGroupId(groups[0]?.id || 'grp_starter');
     setUStatus('active');
     setUDeleteProtected(false);
+    setUAllowSystemSmtpPool(false);
     setUError(null);
     setUserModal(true);
   };
@@ -246,6 +270,7 @@ export function UsersGroupsView({
     setUGroupId(u.groupId);
     setUStatus(u.status);
     setUDeleteProtected(Boolean(u.deleteProtected || u.role === 'super_admin'));
+    setUAllowSystemSmtpPool(Boolean(u.allowSystemSmtpPool || u.role === 'super_admin' || u.role === 'admin'));
     setUError(null);
     setUserModal(true);
   };
@@ -283,6 +308,7 @@ export function UsersGroupsView({
             groupId: uGroupId,
             status: uStatus,
             deleteProtected: uRole === 'super_admin' ? true : uDeleteProtected,
+            allowSystemSmtpPool: uRole === 'super_admin' || uRole === 'admin' ? true : uAllowSystemSmtpPool,
             ...(uPassword.trim() ? { password: uPassword.trim() } : {}),
           },
         });
@@ -297,6 +323,7 @@ export function UsersGroupsView({
             password: uPassword,
             role: uRole,
             groupId: uGroupId || groups[0]?.id,
+            allowSystemSmtpPool: uRole === 'super_admin' || uRole === 'admin' ? true : uAllowSystemSmtpPool,
             preferredChannels: channels.filter((c) => c.enabled).slice(0, 2).map((c) => c.id),
           },
         });
@@ -384,6 +411,30 @@ export function UsersGroupsView({
     try {
       await apiRequest(`/api/users/${user.id}`, { method: 'PUT', body: { groupId } });
       onNotify('success', isEn ? `Updated group assignment for ${user.username}` : `已调整「${user.username}」所属分组`);
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Update failed');
+    }
+  };
+
+  const handleToggleSystemSmtpPool = async (user: UserAccount) => {
+    if (user.role === 'super_admin' || user.role === 'admin') return;
+    const nextAllowed = !user.allowSystemSmtpPool;
+    try {
+      await apiRequest(`/api/users/${user.id}`, {
+        method: 'PUT',
+        body: { allowSystemSmtpPool: nextAllowed },
+      });
+      onNotify(
+        nextAllowed ? 'success' : 'warning',
+        nextAllowed
+          ? isEn
+            ? `Granted System SMTP Pool access to ${user.username}`
+            : `已授权「${user.username}」使用系统 SMTP 中继池`
+          : isEn
+            ? `Revoked System SMTP Pool access from ${user.username}`
+            : `已收回「${user.username}」的系统 SMTP 中继池使用权限`
+      );
       await onRefresh();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Update failed');
@@ -544,6 +595,9 @@ export function UsersGroupsView({
                 <th className="px-4 py-3 text-right font-medium whitespace-nowrap">{t.users.dailyQuota}</th>
                 <th className="px-4 py-3 text-right font-medium whitespace-nowrap">{t.users.monthlyQuota}</th>
                 <th className="px-4 py-3 text-right font-medium whitespace-nowrap">{t.users.rateLimit}</th>
+                <th className="px-4 py-3 font-medium whitespace-nowrap">
+                  {isEn ? 'App / AI Quotas' : 'Application 额度'}
+                </th>
                 <th className="px-4 py-3 font-medium whitespace-nowrap">{t.users.allowedChannels}</th>
                 <th className="px-4 py-3 text-right font-medium whitespace-nowrap">{t.users.members}</th>
                 <th className="px-5 py-3 text-right font-medium whitespace-nowrap">{t.common.actions}</th>
@@ -552,7 +606,7 @@ export function UsersGroupsView({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {filteredGroups.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-6 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                  <td colSpan={8} className="px-6 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
                     {t.common.noData}
                   </td>
                 </tr>
@@ -582,7 +636,15 @@ export function UsersGroupsView({
                     <td className="px-4 py-3.5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
                       {g.rateLimitPerMin}/min
                     </td>
-                    <td className="max-w-[220px] px-4 py-3.5 text-[11px] text-slate-600 dark:text-slate-400">
+                    <td className="px-4 py-3.5 font-mono text-[11px] tabular-nums text-slate-700 dark:text-slate-300">
+                      <div>
+                        {g.appQuota?.maxAppsPerUser ?? 25} apps · {g.appQuota?.maxCustomServicesPerUser ?? 10} svc
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        AI {g.appQuota?.monthlyAiStepsPerUser ?? 500}/mo · {g.appQuota?.defaultAppDailyLimit ?? 500}/day
+                      </div>
+                    </td>
+                    <td className="max-w-[200px] px-4 py-3.5 text-[11px] text-slate-600 dark:text-slate-400">
                       {g.allowedChannels.join(' · ')}
                     </td>
                     <td className="px-4 py-3.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
@@ -654,13 +716,14 @@ export function UsersGroupsView({
                 <th className="px-3 py-3 font-medium whitespace-nowrap">{isEn ? 'Role & Status' : '角色与状态'}</th>
                 <th className="px-3 py-3 font-medium whitespace-nowrap">{t.users.boundIdentities}</th>
                 <th className="px-3 py-3 font-medium whitespace-nowrap">{isEn ? 'Group' : '所属分组'}</th>
+                <th className="px-3 py-3 font-medium whitespace-nowrap">{t.users.systemSmtpPool}</th>
                 <th className="px-4 py-3 text-right font-medium whitespace-nowrap">{t.common.actions}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {filteredUsers.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="px-6 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                  <td colSpan={6} className="px-6 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
                     {t.common.noData}
                   </td>
                 </tr>
@@ -752,6 +815,25 @@ export function UsersGroupsView({
                             </option>
                           ))}
                         </select>
+                      </td>
+                      <td className="px-3 py-3 whitespace-nowrap">
+                        {u.role === 'super_admin' || u.role === 'admin' ? (
+                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            {t.users.poolDefaultAdmin}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleSystemSmtpPool(u)}
+                            className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                              u.allowSystemSmtpPool
+                                ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                            }`}
+                          >
+                            {u.allowSystemSmtpPool ? t.users.poolAllowed : t.users.poolDenied}
+                          </button>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
@@ -915,6 +997,79 @@ export function UsersGroupsView({
                   />
                 </div>
               </div>
+              {/* Application Quota Policy */}
+              <div className="space-y-2 rounded-md border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50">
+                <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                  {isEn ? 'Application & Service Quotas (Per User)' : 'Application 应用与自定义服务额度（按成员）'}
+                </div>
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                  <div>
+                    <label htmlFor="grp-max-apps" className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">
+                      {isEn ? 'Max Applets' : '最大应用数'}
+                    </label>
+                    <input
+                      id="grp-max-apps"
+                      type="number"
+                      min={1}
+                      value={gMaxApps}
+                      onChange={(e) => setGMaxApps(e.target.value)}
+                      className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="grp-max-svc" className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">
+                      {isEn ? 'Max Custom Svc' : '最大自定义服务'}
+                    </label>
+                    <input
+                      id="grp-max-svc"
+                      type="number"
+                      min={0}
+                      value={gMaxServices}
+                      onChange={(e) => setGMaxServices(e.target.value)}
+                      className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="grp-ai-mo" className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">
+                      {isEn ? 'Monthly AI Steps' : '月 AI 步数额度'}
+                    </label>
+                    <input
+                      id="grp-ai-mo"
+                      type="number"
+                      min={0}
+                      value={gAppAiMonthly}
+                      onChange={(e) => setGAppAiMonthly(e.target.value)}
+                      className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="grp-app-daily" className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">
+                      {isEn ? 'Default App /day' : '单应用默认日上限'}
+                    </label>
+                    <input
+                      id="grp-app-daily"
+                      type="number"
+                      min={0}
+                      value={gAppDaily}
+                      onChange={(e) => setGAppDaily(e.target.value)}
+                      className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label htmlFor="grp-app-monthly" className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">
+                      {isEn ? 'Default App /month' : '单应用默认月上限'}
+                    </label>
+                    <input
+                      id="grp-app-monthly"
+                      type="number"
+                      min={0}
+                      value={gAppMonthly}
+                      onChange={(e) => setGAppMonthly(e.target.value)}
+                      className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+              </div>
               <div>
                 <div className="mb-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">{t.users.allowedChannels}</div>
                 <div className="grid grid-cols-2 gap-2 text-xs text-slate-700 dark:text-slate-300">
@@ -1066,6 +1221,21 @@ export function UsersGroupsView({
                   </select>
                 </div>
               </div>
+              {uRole === 'member' && (
+                <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={uAllowSystemSmtpPool}
+                    onChange={(e) => setUAllowSystemSmtpPool(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>
+                    {isEn
+                      ? 'Allow fallback to System SMTP Relay Pool'
+                      : '允许使用系统 SMTP 中继池（未勾选则仅限个人中继池）'}
+                  </span>
+                </label>
+              )}
               {editingUserId && uRole !== 'super_admin' && (
                 <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-700 dark:text-slate-300">
                   <label className="inline-flex cursor-pointer items-center gap-2">

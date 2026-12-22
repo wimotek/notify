@@ -6,17 +6,16 @@ import {
   Check,
   Copy,
   Mail,
-  Moon,
   Server,
   ShieldAlert,
   ShieldCheck,
-  Sun,
   Terminal,
   Webhook,
 } from 'lucide-react';
 import type { ChannelType, Locale, SenderRewriteMode, ThemeMode, ToastType } from '../types/notify';
 import { getChannelLabel, LOCALE_LABELS } from '../lib/i18n';
 import { apiRequest } from '../lib/api';
+import { ThemeSelector } from './ThemeSelector';
 
 interface PublicOverview {
   platformName: string;
@@ -46,7 +45,7 @@ interface LandingViewProps {
   locale: Locale;
   setLocale: (l: Locale) => void;
   theme: ThemeMode;
-  toggleTheme: () => void;
+  setTheme: (mode: ThemeMode) => void;
   onOpenLogin: () => void;
   onNotify: (type: ToastType, message: string, detail?: string) => void;
 }
@@ -98,7 +97,7 @@ export function LandingView({
   locale,
   setLocale,
   theme,
-  toggleTheme,
+  setTheme,
   onOpenLogin,
   onNotify,
 }: LandingViewProps) {
@@ -718,14 +717,7 @@ Password:      ntf_smtp_dedicated_password (独立 SMTP 专用密码，仅创建
                 </option>
               ))}
             </select>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </button>
+            <ThemeSelector theme={theme} setTheme={setTheme} locale={locale} />
           </div>
         </div>
       </footer>

@@ -82,8 +82,10 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/users", s.handleUsersCollection)
 	mux.HandleFunc("/api/users/", s.handleUserItem)
 
-	// System & Backups & Redis Test
+	// System & Backups & Redis Test & OAuth Verification
 	mux.HandleFunc("/api/system", s.handleSystem)
+	mux.HandleFunc("/api/system/oauth/test", s.handleSystemOAuthTest)
+	mux.HandleFunc("/api/system/oauth/enable", s.handleSystemOAuthEnable)
 	mux.HandleFunc("/api/system/backups", s.handleSystemBackup)
 	mux.HandleFunc("/api/system/test-redis", s.handleSystemTestRedis)
 
@@ -136,12 +138,16 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	activeChannels := 0
 	for _, c := range s.state.Channels {
-		if c.Enabled {
+		if c.OwnerUserID == "" && c.Enabled {
 			activeChannels++
 		}
 	}
-	healthyRelays, dailyUsed, dailyCap, monthlyUsed, monthlyCap := 0, 0, 0, 0, 0
+	healthyRelays, totalSysRelays, dailyUsed, dailyCap, monthlyUsed, monthlyCap := 0, 0, 0, 0, 0, 0
 	for _, rel := range s.state.Relays {
+		if rel.OwnerUserID != "" {
+			continue
+		}
+		totalSysRelays++
 		if rel.Enabled && rel.Status == "healthy" {
 			healthyRelays++
 		}
@@ -217,7 +223,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		SuccessRate:         rate,
 		ActiveChannels:      activeChannels,
 		HealthyRelays:       healthyRelays,
-		TotalRelays:         len(s.state.Relays),
+		TotalRelays:         totalSysRelays,
 		DailySMTPUsed:       dailyUsed,
 		DailySMTPCapacity:   dailyCap,
 		MonthlySMTPUsed:     monthlyUsed,
@@ -277,6 +283,42 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"logs": out})
 }
 
+func canManageChannelLocked(actor StoredUser, ch StoredChannel) bool {
+	if ch.OwnerUserID != "" {
+		return ch.OwnerUserID == actor.ID
+	}
+	return isAdminUser(actor)
+}
+
+func canManageRelayLocked(actor StoredUser, rel StoredSMTPRelay) bool {
+	if rel.OwnerUserID != "" {
+		return rel.OwnerUserID == actor.ID
+	}
+	return isAdminUser(actor)
+}
+
+func canUseSystemSMTPLocked(actor StoredUser) bool {
+	return isAdminUser(actor) || actor.AllowSystemSMTPPool
+}
+
+func (s *Server) systemSMTPAccessForUserLocked(actor StoredUser) SystemSMTPAccess {
+	healthy, total := 0, 0
+	for _, rel := range s.state.Relays {
+		if rel.OwnerUserID != "" {
+			continue
+		}
+		total++
+		if rel.Enabled && rel.Status == "healthy" {
+			healthy++
+		}
+	}
+	return SystemSMTPAccess{
+		Allowed:           canUseSystemSMTPLocked(actor),
+		HealthyRelayCount: healthy,
+		TotalRelayCount:   total,
+	}
+}
+
 func toChannelDTO(c StoredChannel) ChannelDTO {
 	cfg := c.Config
 	if cfg == nil {
@@ -284,6 +326,7 @@ func toChannelDTO(c StoredChannel) ChannelDTO {
 	}
 	return ChannelDTO{
 		ID:           c.ID,
+		OwnerUserID:  c.OwnerUserID,
 		Name:         c.Name,
 		Type:         c.Type,
 		Enabled:      c.Enabled,
@@ -298,21 +341,37 @@ func toChannelDTO(c StoredChannel) ChannelDTO {
 }
 
 func (s *Server) handleChannelsCollection(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
+		scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+		if !isAdminUser(actor) {
+			scope = "personal"
+		} else if scope != "personal" {
+			scope = "system"
+		}
 		s.mu.RLock()
-		out := make([]ChannelDTO, 0, len(s.state.Channels))
+		out := make([]ChannelDTO, 0)
 		for _, c := range s.state.Channels {
-			out = append(out, toChannelDTO(c))
+			if scope == "personal" {
+				if c.OwnerUserID == actor.ID {
+					out = append(out, toChannelDTO(c))
+				}
+			} else {
+				if c.OwnerUserID == "" {
+					out = append(out, toChannelDTO(c))
+				}
+			}
 		}
 		s.mu.RUnlock()
-		writeJSON(w, http.StatusOK, map[string]any{"channels": out})
+		writeJSON(w, http.StatusOK, map[string]any{"scope": scope, "channels": out})
 	case http.MethodPost:
 		var req struct {
+			Scope       string            `json:"scope"`
 			Name        string            `json:"name"`
 			Type        string            `json:"type"`
 			Enabled     *bool             `json:"enabled"`
@@ -336,8 +395,13 @@ func (s *Server) handleChannelsCollection(w http.ResponseWriter, r *http.Request
 		if req.Enabled != nil {
 			enabled = *req.Enabled
 		}
+		ownerID := actor.ID
+		if isAdminUser(actor) && strings.TrimSpace(req.Scope) != "personal" {
+			ownerID = ""
+		}
 		ch := StoredChannel{
 			ID:          "ch_" + randomHex(6),
+			OwnerUserID: ownerID,
 			Name:        strings.TrimSpace(req.Name),
 			Type:        strings.TrimSpace(req.Type),
 			Enabled:     enabled,
@@ -349,7 +413,9 @@ func (s *Server) handleChannelsCollection(w http.ResponseWriter, r *http.Request
 		s.mu.Lock()
 		if ch.IsDefault {
 			for i := range s.state.Channels {
-				s.state.Channels[i].IsDefault = false
+				if s.state.Channels[i].OwnerUserID == ownerID {
+					s.state.Channels[i].IsDefault = false
+				}
 			}
 		}
 		s.state.Channels = append(s.state.Channels, ch)
@@ -374,7 +440,6 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
 		s.mu.RLock()
 		var targetCh *StoredChannel
-		hasEnabledRelay := s.hasEnabledSMTPLocked()
 		for i := range s.state.Channels {
 			if s.state.Channels[i].ID == id {
 				cp := s.state.Channels[i]
@@ -382,9 +447,14 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		hasEnabledRelay := s.hasEnabledSMTPForUserLocked(actor)
 		s.mu.RUnlock()
 		if targetCh == nil {
 			writeError(w, http.StatusNotFound, "Channel not found")
+			return
+		}
+		if !canManageChannelLocked(actor, *targetCh) {
+			writeError(w, http.StatusForbidden, "You do not have permission to test this channel")
 			return
 		}
 
@@ -417,7 +487,7 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 		case "smtp":
 			if !hasEnabledRelay {
 				testOK = false
-				testDetail = "No enabled SMTP relay configured in SMTP Relay Pool"
+				testDetail = "No enabled SMTP relay configured (add a personal relay or request system pool access)"
 			} else {
 				testOK = true
 				testDetail = fmt.Sprintf("SMTP pool channel %s ready", targetCh.Name)
@@ -470,6 +540,10 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 		for i := range s.state.Channels {
 			if s.state.Channels[i].ID == id {
 				ch := &s.state.Channels[i]
+				if !canManageChannelLocked(actor, *ch) {
+					writeError(w, http.StatusForbidden, "You do not have permission to modify this channel")
+					return
+				}
 				if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
 					ch.Name = strings.TrimSpace(*req.Name)
 				}
@@ -479,7 +553,9 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 				if req.IsDefault != nil {
 					if *req.IsDefault {
 						for j := range s.state.Channels {
-							s.state.Channels[j].IsDefault = false
+							if s.state.Channels[j].OwnerUserID == ch.OwnerUserID {
+								s.state.Channels[j].IsDefault = false
+							}
 						}
 					}
 					ch.IsDefault = *req.IsDefault
@@ -501,6 +577,10 @@ func (s *Server) handleChannelItem(w http.ResponseWriter, r *http.Request) {
 		defer s.mu.Unlock()
 		for i := range s.state.Channels {
 			if s.state.Channels[i].ID == id {
+				if !canManageChannelLocked(actor, s.state.Channels[i]) {
+					writeError(w, http.StatusForbidden, "You do not have permission to delete this channel")
+					return
+				}
 				s.state.Channels = append(s.state.Channels[:i], s.state.Channels[i+1:]...)
 				_ = s.saveStateLocked()
 				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -520,6 +600,7 @@ func toSMTPRelayDTO(rel StoredSMTPRelay) SMTPRelayDTO {
 	}
 	return SMTPRelayDTO{
 		ID:                    rel.ID,
+		OwnerUserID:           rel.OwnerUserID,
 		Name:                  rel.Name,
 		Provider:              rel.Provider,
 		Host:                  rel.Host,
@@ -561,10 +642,39 @@ func (s *Server) handleSMTPCollection(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
+		scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+		if !isAdminUser(actor) {
+			scope = "personal"
+		} else if scope != "personal" {
+			scope = "system"
+		}
 		s.mu.RLock()
-		relays := make([]SMTPRelayDTO, 0, len(s.state.Relays))
+		access := s.systemSMTPAccessForUserLocked(actor)
+		relays := make([]SMTPRelayDTO, 0)
 		for _, rel := range s.state.Relays {
-			relays = append(relays, toSMTPRelayDTO(rel))
+			if scope == "personal" {
+				if rel.OwnerUserID == actor.ID {
+					relays = append(relays, toSMTPRelayDTO(rel))
+				}
+			} else {
+				if rel.OwnerUserID == "" {
+					relays = append(relays, toSMTPRelayDTO(rel))
+				}
+			}
+		}
+		if scope == "personal" {
+			personalStrat := actor.PersonalSMTPStrategy
+			if personalStrat == "" {
+				personalStrat = "failover"
+			}
+			s.mu.RUnlock()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"scope":            "personal",
+				"strategy":         personalStrat,
+				"relays":           relays,
+				"systemSmtpAccess": access,
+			})
+			return
 		}
 		alerts := make([]RelayIncidentAlert, 0, len(s.state.RelayAlerts))
 		alerts = append(alerts, s.state.RelayAlerts...)
@@ -575,65 +685,72 @@ func (s *Server) handleSMTPCollection(w http.ResponseWriter, r *http.Request) {
 		alertPolicy := s.cfg.RelayAlertPolicy
 		s.mu.RUnlock()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"strategy":      strategy,
-			"relays":        relays,
-			"inboundConfig": inbound,
-			"alertPolicy":   alertPolicy,
-			"alerts":        alerts,
-			"queue":         queue,
+			"scope":            "system",
+			"strategy":         strategy,
+			"relays":           relays,
+			"inboundConfig":    inbound,
+			"alertPolicy":      alertPolicy,
+			"alerts":           alerts,
+			"queue":            queue,
+			"systemSmtpAccess": access,
 		})
 	case http.MethodPost:
-		if !isAdminUser(actor) {
-			writeError(w, http.StatusForbidden, "Administrator privileges required")
-			return
+		var req struct {
+			StoredSMTPRelay
+			Scope string `json:"scope"`
 		}
-		var req StoredSMTPRelay
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
 			return
 		}
-		if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.Host) == "" || req.Port <= 0 || strings.TrimSpace(req.FromAddress) == "" {
+		relay := req.StoredSMTPRelay
+		if strings.TrimSpace(relay.Name) == "" || strings.TrimSpace(relay.Host) == "" || relay.Port <= 0 || strings.TrimSpace(relay.FromAddress) == "" {
 			writeError(w, http.StatusBadRequest, "Name, host, port, and sender address are required")
 			return
 		}
-		req.ID = "smtp_" + randomHex(6)
-		req.Name = strings.TrimSpace(req.Name)
-		req.Host = strings.TrimSpace(req.Host)
-		req.FromAddress = strings.TrimSpace(req.FromAddress)
-		req.FromName = strings.TrimSpace(req.FromName)
-		if req.FromName == "" {
-			req.FromName = "Notify"
+		ownerID := actor.ID
+		if isAdminUser(actor) && strings.TrimSpace(req.Scope) != "personal" {
+			ownerID = ""
 		}
-		if req.Provider == "" {
-			req.Provider = "custom"
+		relay.ID = "smtp_" + randomHex(6)
+		relay.OwnerUserID = ownerID
+		relay.Name = strings.TrimSpace(relay.Name)
+		relay.Host = strings.TrimSpace(relay.Host)
+		relay.FromAddress = strings.TrimSpace(relay.FromAddress)
+		relay.FromName = strings.TrimSpace(relay.FromName)
+		if relay.FromName == "" {
+			relay.FromName = "Notify"
 		}
-		if req.TLSMode == "" {
-			req.TLSMode = "starttls"
+		if relay.Provider == "" {
+			relay.Provider = "custom"
 		}
-		if req.Priority <= 0 {
-			req.Priority = 10
+		if relay.TLSMode == "" {
+			relay.TLSMode = "starttls"
 		}
-		if req.Weight <= 0 {
-			req.Weight = 1
+		if relay.Priority <= 0 {
+			relay.Priority = 10
 		}
-		if req.MonthlyResetDay < 1 || req.MonthlyResetDay > 28 {
-			req.MonthlyResetDay = 1
+		if relay.Weight <= 0 {
+			relay.Weight = 1
 		}
-		if req.ResetTimezone == "" {
-			req.ResetTimezone = "UTC"
+		if relay.MonthlyResetDay < 1 || relay.MonthlyResetDay > 28 {
+			relay.MonthlyResetDay = 1
 		}
-		if req.RetryBackoffMs <= 0 {
-			req.RetryBackoffMs = 250
+		if relay.ResetTimezone == "" {
+			relay.ResetTimezone = "UTC"
 		}
-		req.Status = "healthy"
-		if !req.Enabled {
-			req.Status = "disabled"
+		if relay.RetryBackoffMs <= 0 {
+			relay.RetryBackoffMs = 250
+		}
+		relay.Status = "healthy"
+		if !relay.Enabled {
+			relay.Status = "disabled"
 		}
 		s.mu.Lock()
-		s.state.Relays = append(s.state.Relays, req)
+		s.state.Relays = append(s.state.Relays, relay)
 		_ = s.saveStateLocked()
 		s.mu.Unlock()
-		writeJSON(w, http.StatusCreated, map[string]any{"relay": toSMTPRelayDTO(req)})
+		writeJSON(w, http.StatusCreated, map[string]any{"relay": toSMTPRelayDTO(relay)})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
@@ -649,11 +766,8 @@ func (s *Server) handleSMTPStrategy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
-	if !isAdminUser(actor) {
-		writeError(w, http.StatusForbidden, "Administrator privileges required")
-		return
-	}
 	var req struct {
+		Scope    string `json:"scope"`
 		Strategy string `json:"strategy"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
@@ -664,21 +778,30 @@ func (s *Server) handleSMTPStrategy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid SMTP routing strategy")
 		return
 	}
+	if !isAdminUser(actor) || strings.TrimSpace(req.Scope) == "personal" {
+		s.mu.Lock()
+		for i := range s.state.Users {
+			if s.state.Users[i].ID == actor.ID {
+				s.state.Users[i].PersonalSMTPStrategy = req.Strategy
+				break
+			}
+		}
+		_ = s.saveStateLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"scope": "personal", "strategy": req.Strategy})
+		return
+	}
 	s.mu.Lock()
 	s.cfg.SMTPStrategy = req.Strategy
 	_ = s.saveConfigLocked()
 	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"strategy": req.Strategy})
+	writeJSON(w, http.StatusOK, map[string]any{"scope": "system", "strategy": req.Strategy})
 }
 
 func (s *Server) handleSMTPItem(w http.ResponseWriter, r *http.Request) {
 	actor, _, ok := s.authenticateRequest(r, false)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
-		return
-	}
-	if !isAdminUser(actor) {
-		writeError(w, http.StatusForbidden, "Administrator privileges required")
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/smtp/")
@@ -698,6 +821,10 @@ func (s *Server) handleSMTPItem(w http.ResponseWriter, r *http.Request) {
 		s.mu.RUnlock()
 		if target == nil {
 			writeError(w, http.StatusNotFound, "SMTP relay not found")
+			return
+		}
+		if !canManageRelayLocked(actor, *target) {
+			writeError(w, http.StatusForbidden, "You do not have permission to test this SMTP relay")
 			return
 		}
 		pool := smtppool.NewPool(smtppool.StrategyFailover, []*smtppool.Relay{{
@@ -737,6 +864,10 @@ func (s *Server) handleSMTPItem(w http.ResponseWriter, r *http.Request) {
 		for i := range s.state.Relays {
 			if s.state.Relays[i].ID == id {
 				rel := &s.state.Relays[i]
+				if !canManageRelayLocked(actor, *rel) {
+					writeError(w, http.StatusForbidden, "You do not have permission to modify this SMTP relay")
+					return
+				}
 				if v, ok := req["name"].(string); ok && strings.TrimSpace(v) != "" {
 					rel.Name = strings.TrimSpace(v)
 				}
@@ -819,6 +950,10 @@ func (s *Server) handleSMTPItem(w http.ResponseWriter, r *http.Request) {
 		defer s.mu.Unlock()
 		for i := range s.state.Relays {
 			if s.state.Relays[i].ID == id {
+				if !canManageRelayLocked(actor, s.state.Relays[i]) {
+					writeError(w, http.StatusForbidden, "You do not have permission to delete this SMTP relay")
+					return
+				}
 				s.state.Relays = append(s.state.Relays[:i], s.state.Relays[i+1:]...)
 				_ = s.saveStateLocked()
 				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1014,8 +1149,9 @@ func (s *Server) handleUsersCollection(w http.ResponseWriter, r *http.Request) {
 			Password          string   `json:"password"`
 			Role              string   `json:"role"`
 			GroupID           string   `json:"groupId"`
-			PreferredChannels []string `json:"preferredChannels"`
-			DeleteProtected   bool     `json:"deleteProtected"`
+			PreferredChannels   []string `json:"preferredChannels"`
+			AllowSystemSMTPPool *bool    `json:"allowSystemSmtpPool"`
+			DeleteProtected     bool     `json:"deleteProtected"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -1062,6 +1198,10 @@ func (s *Server) handleUsersCollection(w http.ResponseWriter, r *http.Request) {
 		if prefs == nil {
 			prefs = []string{}
 		}
+		allowSysSMTP := role == "super_admin" || role == "admin"
+		if !allowSysSMTP && req.AllowSystemSMTPPool != nil {
+			allowSysSMTP = *req.AllowSystemSMTPPool
+		}
 		u := StoredUser{
 			ID:                    "usr_" + randomHex(6),
 			Username:              uname,
@@ -1072,6 +1212,8 @@ func (s *Server) handleUsersCollection(w http.ResponseWriter, r *http.Request) {
 			GroupID:               groupID,
 			PreferredChannels:     prefs,
 			RoutingRules:          []NotificationRoutingRule{},
+			AllowSystemSMTPPool:   allowSysSMTP,
+			PersonalSMTPStrategy:  "failover",
 			APIKeyPrefix:          prefix,
 			APIKeyMasked:          masked,
 			APIKeyHash:            keyHash,
@@ -1182,9 +1324,10 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 			Email           *string `json:"email"`
 			Role            *string `json:"role"`
 			GroupID         *string `json:"groupId"`
-			Status          *string `json:"status"`
-			DeleteProtected *bool   `json:"deleteProtected"`
-			Password        *string `json:"password"`
+			Status              *string `json:"status"`
+			AllowSystemSMTPPool *bool   `json:"allowSystemSmtpPool"`
+			DeleteProtected     *bool   `json:"deleteProtected"`
+			Password            *string `json:"password"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -1242,6 +1385,11 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 					}
 					u.Status = *req.Status
 				}
+				if isAdminUser(*u) {
+					u.AllowSystemSMTPPool = true
+				} else if req.AllowSystemSMTPPool != nil {
+					u.AllowSystemSMTPPool = *req.AllowSystemSMTPPool
+				}
 				if req.DeleteProtected != nil {
 					u.DeleteProtected = *req.DeleteProtected
 				}
@@ -1288,6 +1436,20 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				s.state.WebPushSubscriptions = nextSubs
+				nextChannels := make([]StoredChannel, 0, len(s.state.Channels))
+				for _, ch := range s.state.Channels {
+					if ch.OwnerUserID != id {
+						nextChannels = append(nextChannels, ch)
+					}
+				}
+				s.state.Channels = nextChannels
+				nextRelays := make([]StoredSMTPRelay, 0, len(s.state.Relays))
+				for _, rel := range s.state.Relays {
+					if rel.OwnerUserID != id {
+						nextRelays = append(nextRelays, rel)
+					}
+				}
+				s.state.Relays = nextRelays
 				_ = s.saveStateLocked()
 				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 				return
@@ -1316,22 +1478,26 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"system": sys, "backups": backups})
 	case http.MethodPut:
+		actor, _, _ := s.authenticateRequest(r, false)
+		if !isAdminUser(actor) {
+			writeError(w, http.StatusForbidden, "Administrator privileges required")
+			return
+		}
 		var req struct {
-			IssuerURL           *string `json:"issuerUrl"`
-			RedisAddr           *string `json:"redisAddr"`
-			RedisUsername       *string `json:"redisUsername"`
-			RedisPassword       *string `json:"redisPassword"`
-			RedisDB             *int    `json:"redisDb"`
-			RedisTLS            *bool   `json:"redisTls"`
-			BackupRetentionDays *int    `json:"backupRetentionDays"`
-			BackupIntervalHours *int    `json:"backupIntervalHours"`
-			OAuth               *struct {
-				Issuer                   string `json:"issuer"`
-				ClientID                 string `json:"clientId"`
-				ClientSecret             string `json:"clientSecret"`
-				RedirectURI              string `json:"redirectUri"`
-				AllowNewUserRegistration *bool  `json:"allowNewUserRegistration"`
-			} `json:"oauth"`
+			IssuerURL           *string           `json:"issuerUrl"`
+			RedisAddr           *string           `json:"redisAddr"`
+			RedisUsername       *string           `json:"redisUsername"`
+			RedisPassword       *string           `json:"redisPassword"`
+			RedisDB             *int              `json:"redisDb"`
+			RedisTLS            *bool             `json:"redisTls"`
+			BackupRetentionDays *int              `json:"backupRetentionDays"`
+			BackupIntervalHours *int              `json:"backupIntervalHours"`
+			OAuth               *oauthConfigPatch `json:"oauth"`
+			Turnstile           *struct {
+				Enabled   *bool   `json:"enabled"`
+				SiteKey   *string `json:"siteKey"`
+				SecretKey *string `json:"secretKey"`
+			} `json:"turnstile"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -1376,14 +1542,20 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 			s.cfg.BackupIntervalHours = *req.BackupIntervalHours
 		}
 		if req.OAuth != nil {
-			s.cfg.OAuthIssuer = strings.TrimRight(strings.TrimSpace(req.OAuth.Issuer), "/")
-			s.cfg.OAuthClientID = strings.TrimSpace(req.OAuth.ClientID)
-			if req.OAuth.ClientSecret != "" {
-				s.cfg.OAuthClientSecret = req.OAuth.ClientSecret
+			s.applyOAuthPatchLocked(req.OAuth)
+		}
+		if req.Turnstile != nil {
+			if req.Turnstile.Enabled != nil {
+				s.cfg.TurnstileEnabled = *req.Turnstile.Enabled
 			}
-			s.cfg.OAuthRedirectURI = strings.TrimSpace(req.OAuth.RedirectURI)
-			if req.OAuth.AllowNewUserRegistration != nil {
-				s.cfg.AllowNewUserReg = *req.OAuth.AllowNewUserRegistration
+			if req.Turnstile.SiteKey != nil {
+				s.cfg.TurnstileSiteKey = strings.TrimSpace(*req.Turnstile.SiteKey)
+			}
+			if req.Turnstile.SecretKey != nil {
+				sec := strings.TrimSpace(*req.Turnstile.SecretKey)
+				if sec != "" && sec != "••••••••" && sec != "••••••••••••••••" {
+					s.cfg.TurnstileSecretKey = sec
+				}
 			}
 		}
 		nextRedis := s.cfg.Redis
@@ -1534,10 +1706,34 @@ func (s *Server) executeDispatchForActor(ctx context.Context, actor StoredUser, 
 
 func (s *Server) executeDispatchForActorEx(ctx context.Context, actor StoredUser, logSource, ruleSource, title, content, priority, recipient, sourceTag string, requestedTargets []string) (bool, string, []DeliveryLog, string) {
 	s.mu.RLock()
-	relays := append([]StoredSMTPRelay(nil), s.state.Relays...)
-	channels := append([]StoredChannel(nil), s.state.Channels...)
-	strategy := s.cfg.SMTPStrategy
-	hasEnabledSMTP := s.hasEnabledSMTPLocked()
+	personalRelays := make([]StoredSMTPRelay, 0)
+	systemRelays := make([]StoredSMTPRelay, 0)
+	for _, rel := range s.state.Relays {
+		if rel.OwnerUserID == actor.ID {
+			personalRelays = append(personalRelays, rel)
+		} else if rel.OwnerUserID == "" {
+			systemRelays = append(systemRelays, rel)
+		}
+	}
+	allowSysSMTP := canUseSystemSMTPLocked(actor)
+	personalChannels := make([]StoredChannel, 0)
+	systemChannels := make([]StoredChannel, 0)
+	for _, ch := range s.state.Channels {
+		if ch.OwnerUserID == actor.ID {
+			personalChannels = append(personalChannels, ch)
+		} else if ch.OwnerUserID == "" {
+			systemChannels = append(systemChannels, ch)
+		}
+	}
+	channels := make([]StoredChannel, 0, len(personalChannels)+len(systemChannels))
+	channels = append(channels, personalChannels...)
+	channels = append(channels, systemChannels...)
+	systemStrategy := s.cfg.SMTPStrategy
+	personalStrategy := actor.PersonalSMTPStrategy
+	if personalStrategy == "" {
+		personalStrategy = "failover"
+	}
+	hasEnabledSMTP := s.hasEnabledSMTPForUserLocked(actor)
 	hasWebPushSubs := false
 	for _, sub := range s.state.WebPushSubscriptions {
 		if sub.UserID == actor.ID {
@@ -1671,7 +1867,7 @@ func (s *Server) executeDispatchForActorEx(ctx context.Context, actor StoredUser
 		status    string
 	}
 	chUpdates := map[string]channelStatUpdate{}
-	usedRelayNames := make([]string, 0)
+	usedRelayIDs := make([]string, 0)
 
 	logs := make([]DeliveryLog, 0, len(targets))
 	anyOK := false
@@ -1788,35 +1984,17 @@ func (s *Server) executeDispatchForActorEx(ctx context.Context, actor StoredUser
 			}
 			entry.Recipient = smtpRecipient
 
-			poolRelays := make([]*smtppool.Relay, 0, len(relays))
-			for _, rel := range relays {
-				poolRelays = append(poolRelays, &smtppool.Relay{
-					ID:                  rel.ID,
-					Name:                rel.Name,
-					Provider:            rel.Provider,
-					Host:                rel.Host,
-					Port:                rel.Port,
-					Username:            rel.Username,
-					Password:            rel.Password,
-					FromAddress:         rel.FromAddress,
-					FromName:            rel.FromName,
-					TLSMode:             rel.TLSMode,
-					Priority:            rel.Priority,
-					Weight:              rel.Weight,
-					DailyLimit:          rel.DailyLimit,
-					MonthlyLimit:        rel.MonthlyLimit,
-					UsedToday:           rel.UsedToday,
-					UsedThisMonth:       rel.UsedThisMonth,
-					DailyResetHourUTC:   rel.DailyResetHourUTC,
-					DailyResetMinuteUTC: rel.DailyResetMinuteUTC,
-					MonthlyResetDay:     rel.MonthlyResetDay,
-					MaxRetries:          rel.MaxRetries,
-					RetryBackoffMs:      rel.RetryBackoffMs,
-					Enabled:             rel.Enabled,
-				})
-			}
-			pool := smtppool.NewPool(smtppool.Strategy(strategy), poolRelays)
-			relayUsed, attempts, err := pool.Send(ctx, smtpRecipient, title, content)
+			relayUsed, usedRelayID, attempts, err := sendSMTPRelayPools(
+				ctx,
+				personalRelays,
+				personalStrategy,
+				systemRelays,
+				systemStrategy,
+				allowSysSMTP,
+				smtpRecipient,
+				title,
+				content,
+			)
 			for _, a := range attempts {
 				entry.Attempts = append(entry.Attempts, DeliveryAttempt{
 					Attempt:   a.Attempt,
@@ -1831,7 +2009,9 @@ func (s *Server) executeDispatchForActorEx(ctx context.Context, actor StoredUser
 				entry.Status = "delivered"
 				entry.SMTPRelayUsed = relayUsed
 				anyOK = true
-				usedRelayNames = append(usedRelayNames, relayUsed)
+				if usedRelayID != "" {
+					usedRelayIDs = append(usedRelayIDs, usedRelayID)
+				}
 				if matched != nil {
 					upd := chUpdates[matched.ID]
 					upd.sentDelta++
@@ -1959,9 +2139,9 @@ func (s *Server) executeDispatchForActorEx(ctx context.Context, actor StoredUser
 			}
 		}
 	}
-	for _, rName := range usedRelayNames {
+	for _, rID := range usedRelayIDs {
 		for i := range s.state.Relays {
-			if s.state.Relays[i].Name == rName {
+			if s.state.Relays[i].ID == rID {
 				s.state.Relays[i].UsedToday++
 				s.state.Relays[i].UsedThisMonth++
 				s.state.Relays[i].LastUsedAt = now
@@ -2000,6 +2180,103 @@ func (s *Server) executeDispatchForActorEx(ctx context.Context, actor StoredUser
 		}
 	}
 	return anyOK, reqID, logs, errMsg
+}
+
+func sendSMTPRelayPools(
+	ctx context.Context,
+	personalRelays []StoredSMTPRelay,
+	personalStrategy string,
+	systemRelays []StoredSMTPRelay,
+	systemStrategy string,
+	allowSystemFallback bool,
+	to string,
+	subject string,
+	body string,
+) (string, string, []smtppool.Attempt, error) {
+	toPoolRelays := func(list []StoredSMTPRelay) []*smtppool.Relay {
+		out := make([]*smtppool.Relay, 0, len(list))
+		for _, rel := range list {
+			out = append(out, &smtppool.Relay{
+				ID:                  rel.ID,
+				Name:                rel.Name,
+				Provider:            rel.Provider,
+				Host:                rel.Host,
+				Port:                rel.Port,
+				Username:            rel.Username,
+				Password:            rel.Password,
+				FromAddress:         rel.FromAddress,
+				FromName:            rel.FromName,
+				TLSMode:             rel.TLSMode,
+				Priority:            rel.Priority,
+				Weight:              rel.Weight,
+				DailyLimit:          rel.DailyLimit,
+				MonthlyLimit:        rel.MonthlyLimit,
+				UsedToday:           rel.UsedToday,
+				UsedThisMonth:       rel.UsedThisMonth,
+				DailyResetHourUTC:   rel.DailyResetHourUTC,
+				DailyResetMinuteUTC: rel.DailyResetMinuteUTC,
+				MonthlyResetDay:     rel.MonthlyResetDay,
+				MaxRetries:          rel.MaxRetries,
+				RetryBackoffMs:      rel.RetryBackoffMs,
+				Enabled:             rel.Enabled,
+			})
+		}
+		return out
+	}
+
+	var allAttempts []smtppool.Attempt
+	var lastErr error
+
+	if len(personalRelays) > 0 {
+		strat := personalStrategy
+		if strat == "" {
+			strat = "failover"
+		}
+		pool := smtppool.NewPool(smtppool.Strategy(strat), toPoolRelays(personalRelays))
+		relayUsed, attempts, err := pool.Send(ctx, to, subject, body)
+		allAttempts = append(allAttempts, attempts...)
+		if err == nil {
+			relayID := ""
+			for _, rel := range personalRelays {
+				if rel.Name == relayUsed {
+					relayID = rel.ID
+					break
+				}
+			}
+			return relayUsed, relayID, allAttempts, nil
+		}
+		lastErr = err
+	}
+
+	if allowSystemFallback && len(systemRelays) > 0 {
+		strat := systemStrategy
+		if strat == "" {
+			strat = "failover"
+		}
+		pool := smtppool.NewPool(smtppool.Strategy(strat), toPoolRelays(systemRelays))
+		relayUsed, attempts, err := pool.Send(ctx, to, subject, body)
+		base := len(allAttempts)
+		for _, a := range attempts {
+			a.Attempt += base
+			allAttempts = append(allAttempts, a)
+		}
+		if err == nil {
+			relayID := ""
+			for _, rel := range systemRelays {
+				if rel.Name == relayUsed {
+					relayID = rel.ID
+					break
+				}
+			}
+			return relayUsed, relayID, allAttempts, nil
+		}
+		lastErr = err
+	}
+
+	if lastErr == nil {
+		return "", "", allAttempts, fmt.Errorf("no enabled SMTP relays available (add a personal relay or request system pool access)")
+	}
+	return "", "", allAttempts, lastErr
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {

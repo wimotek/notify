@@ -4,22 +4,23 @@ import type { Locale, SystemConfig, ThemeMode, ToastType, UserAccount } from '..
 import { getDict, LOCALE_LABELS } from '../lib/i18n';
 import { validateSetupStep } from '../lib/quotaEngine';
 import { apiRequest, ApiError } from '../lib/api';
+import { ThemeSelector } from './ThemeSelector';
 
 interface SetupWizardProps {
   locale: Locale;
   setLocale: (l: Locale) => void;
   theme: ThemeMode;
-  toggleTheme: () => void;
+  setTheme: (mode: ThemeMode) => void;
   defaultIssuerUrl: string;
   onNotify: (type: ToastType, message: string, detail?: string) => void;
-  onComplete: (payload: { token: string; user: UserAccount; system: SystemConfig }) => void;
+  onComplete: (payload: { token: string; user: UserAccount; system: SystemConfig; demoApiKey?: string }) => void;
 }
 
 export function SetupWizard({
   locale,
   setLocale,
   theme,
-  toggleTheme,
+  setTheme,
   defaultIssuerUrl,
   onNotify,
   onComplete,
@@ -197,13 +198,7 @@ export function SetupWizard({
                 </option>
               ))}
             </select>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              {theme === 'dark' ? t.common.themeLight : t.common.themeDark}
-            </button>
+            <ThemeSelector theme={theme} setTheme={setTheme} locale={locale} />
           </div>
         </div>
       </header>
