@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,8 +24,27 @@ func setNoStoreHeaders(w http.ResponseWriter) {
 	w.Header().Set("Pragma", "no-cache")
 }
 
+func normalizeRedirectURI(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
 func isSecureRequest(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	if r.TLS != nil {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Ssl")), "on") {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("CF-Visitor")), `"https"`) {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Forwarded")), "proto=https") {
+		return true
+	}
+	return false
 }
 
 func sanitizeReturnTo(raw string) string {
@@ -38,13 +58,13 @@ func sanitizeReturnTo(raw string) string {
 func (s *Server) buildOIDCClientLocked(r *http.Request) (*oidc.Client, string, error) {
 	issuer := strings.TrimRight(strings.TrimSpace(s.cfg.OAuthIssuer), "/")
 	clientID := strings.TrimSpace(s.cfg.OAuthClientID)
-	redirectURI := strings.TrimSpace(s.cfg.OAuthRedirectURI)
+	redirectURI := normalizeRedirectURI(s.cfg.OAuthRedirectURI)
 	if issuer == "" || clientID == "" {
 		return nil, "", fmt.Errorf("OAUTH_ISSUER and OAUTH_CLIENT_ID must be configured in System Settings or environment variables")
 	}
 	if redirectURI == "" {
 		scheme := "http"
-		if isSecureRequest(r) {
+		if isSecureRequest(r) || strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.cfg.IssuerURL)), "https://") {
 			scheme = "https"
 		}
 		if r.Host != "" {
@@ -694,8 +714,8 @@ func (s *Server) applyOAuthPatchLocked(oauthPatch *oauthConfigPatch) bool {
 		}
 	}
 	if oauthPatch.RedirectURI != nil {
-		next := strings.TrimSpace(*oauthPatch.RedirectURI)
-		if next != strings.TrimSpace(s.cfg.OAuthRedirectURI) {
+		next := normalizeRedirectURI(*oauthPatch.RedirectURI)
+		if next != normalizeRedirectURI(s.cfg.OAuthRedirectURI) {
 			changed = true
 		}
 		s.cfg.OAuthRedirectURI = next
@@ -823,7 +843,107 @@ func (s *Server) handleSystemOAuthTest(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
+			probeOK := false
 			if endpointsOK && jwksOK {
+				_, challenge, pkceErr := oidc.GeneratePKCE()
+				if pkceErr != nil {
+					result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: false, Detail: pkceErr.Error()})
+					result.Error = pkceErr.Error()
+				} else {
+					q := url.Values{}
+					q.Set("client_id", clientID)
+					q.Set("redirect_uri", redirectURI)
+					q.Set("response_type", "code")
+					q.Set("scope", "openid profile email")
+					q.Set("state", "probe_"+randomHex(12))
+					q.Set("code_challenge", challenge)
+					q.Set("code_challenge_method", "S256")
+					probeURL := doc.AuthorizationEndpoint + "?" + q.Encode()
+					noRedirectClient := &http.Client{
+						Timeout: 8 * time.Second,
+						CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+							return http.ErrUseLastResponse
+						},
+					}
+					pReq, pReqErr := http.NewRequestWithContext(r.Context(), http.MethodGet, probeURL, nil)
+					if pReqErr != nil {
+						result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: false, Detail: pReqErr.Error()})
+						result.Error = pReqErr.Error()
+					} else if pResp, pErr := noRedirectClient.Do(pReq); pErr != nil {
+						result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: false, Detail: pErr.Error()})
+						result.Error = "Authorization probe failed: " + pErr.Error()
+					} else {
+						rawBody, _ := io.ReadAll(io.LimitReader(pResp.Body, 4096))
+						_ = pResp.Body.Close()
+						switch {
+						case pResp.StatusCode >= 300 && pResp.StatusCode < 400:
+							loc := pResp.Header.Get("Location")
+							locErr := ""
+							if loc != "" {
+								if parsedLoc, parseErr := url.Parse(loc); parseErr == nil {
+									if ep := parsedLoc.Query().Get("error"); ep != "" {
+										if ed := parsedLoc.Query().Get("error_description"); ed != "" {
+											locErr = ep + ": " + ed
+										} else {
+											locErr = ep
+										}
+									}
+								}
+							}
+							if locErr != "" {
+								result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: false, Detail: "Provider rejected client_id/redirect_uri (" + locErr + ")"})
+								result.Error = locErr
+							} else {
+								probeOK = true
+								result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: true, Detail: fmt.Sprintf("HTTP %d — Provider accepted client_id & redirect_uri", pResp.StatusCode)})
+							}
+						case pResp.StatusCode >= 200 && pResp.StatusCode < 300:
+							ct := strings.ToLower(pResp.Header.Get("Content-Type"))
+							if strings.Contains(ct, "application/json") {
+								var ep struct {
+									Error            string `json:"error"`
+									ErrorDescription string `json:"error_description"`
+								}
+								if json.Unmarshal(rawBody, &ep) == nil && ep.Error != "" {
+									msg := ep.Error
+									if ep.ErrorDescription != "" {
+										msg += ": " + ep.ErrorDescription
+									}
+									result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: false, Detail: msg})
+									result.Error = msg
+								} else {
+									probeOK = true
+									result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: true, Detail: fmt.Sprintf("HTTP %d — Authorization endpoint accepted parameters", pResp.StatusCode)})
+								}
+							} else {
+								probeOK = true
+								result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: true, Detail: fmt.Sprintf("HTTP %d — Provider login page served cleanly", pResp.StatusCode)})
+							}
+						default:
+							detail := fmt.Sprintf("HTTP %d", pResp.StatusCode)
+							var ep struct {
+								Error            string `json:"error"`
+								ErrorDescription string `json:"error_description"`
+								Message          string `json:"message"`
+							}
+							if json.Unmarshal(rawBody, &ep) == nil && (ep.ErrorDescription != "" || ep.Message != "" || ep.Error != "") {
+								reason := ep.ErrorDescription
+								if reason == "" {
+									reason = ep.Message
+								}
+								if reason == "" {
+									reason = ep.Error
+								}
+								detail = fmt.Sprintf("HTTP %d — %s", pResp.StatusCode, reason)
+							}
+							result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: false, Detail: detail})
+							result.Error = detail
+						}
+					}
+				}
+			}
+
+			if endpointsOK && jwksOK && probeOK {
 				result.Ok = true
 			}
 		}

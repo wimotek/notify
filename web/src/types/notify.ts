@@ -361,6 +361,8 @@ export interface SystemConfig {
   redisHasPassword?: boolean;
   redisDb?: number;
   redisTls?: boolean;
+  siteTitle?: string;
+  siteSubtitle?: string;
   issuerUrl: string;
   oidcEnabled: boolean;
   oauth: OAuthConfig;

@@ -22,6 +22,8 @@ type BootstrapConfig struct {
 	DBDriver            string            `json:"dbDriver"`
 	DBDSN               string            `json:"dbDsn"`
 	Redis               cache.RedisConfig `json:"redis"`
+	SiteTitle           string            `json:"siteTitle,omitempty"`
+	SiteSubtitle        string            `json:"siteSubtitle,omitempty"`
 	IssuerURL           string            `json:"issuerUrl"`
 	BackupEnabled       bool              `json:"backupEnabled"`
 	BackupIntervalHours int               `json:"backupIntervalHours"`
@@ -200,6 +202,8 @@ type SystemConfigDTO struct {
 	RedisHasPassword    bool               `json:"redisHasPassword"`
 	RedisDB             int                `json:"redisDb"`
 	RedisTLS            bool               `json:"redisTls"`
+	SiteTitle           string             `json:"siteTitle"`
+	SiteSubtitle        string             `json:"siteSubtitle"`
 	IssuerURL           string             `json:"issuerUrl"`
 	OIDCEnabled         bool               `json:"oidcEnabled"`
 	OAuth               OAuthConfigDTO     `json:"oauth"`

@@ -19,6 +19,8 @@ import { ThemeSelector } from './ThemeSelector';
 
 interface PublicOverview {
   platformName: string;
+  siteTitle?: string;
+  siteSubtitle?: string;
   activeChannelCount: number;
   supportedChannelCount: number;
   healthyRelayCount: number;
@@ -46,6 +48,8 @@ interface LandingViewProps {
   setLocale: (l: Locale) => void;
   theme: ThemeMode;
   setTheme: (mode: ThemeMode) => void;
+  siteTitle?: string;
+  siteSubtitle?: string;
   onOpenLogin: () => void;
   onNotify: (type: ToastType, message: string, detail?: string) => void;
 }
@@ -98,6 +102,8 @@ export function LandingView({
   setLocale,
   theme,
   setTheme,
+  siteTitle,
+  siteSubtitle,
   onOpenLogin,
   onNotify,
 }: LandingViewProps) {
@@ -127,6 +133,9 @@ export function LandingView({
   const inboundHost = overview?.smtpInbound.host || 'smtp.notify.local';
   const starttlsPort = overview?.smtpInbound.starttlsPort || 587;
   const smtpsPort = overview?.smtpInbound.smtpsPort || 465;
+  const brandTitle =
+    siteTitle?.trim() || overview?.siteTitle?.trim() || overview?.platformName?.trim() || 'notify';
+  const brandSubtitle = siteSubtitle?.trim() || overview?.siteSubtitle?.trim() || '';
 
   const copyText = (id: string, text: string) => {
     navigator.clipboard?.writeText(text);
@@ -216,7 +225,7 @@ Password:      ntf_smtp_dedicated_password (独立 SMTP 专用密码，仅创建
           <a href="#top" className="inline-flex items-center gap-2 whitespace-nowrap shrink-0">
             <Activity className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
             <span className="font-display text-lg font-bold tracking-tight text-slate-950 dark:text-white">
-              notify
+              {brandTitle}
             </span>
           </a>
 
@@ -264,11 +273,12 @@ Password:      ntf_smtp_dedicated_password (独立 SMTP 专用密码，仅创建
           <div className="mx-auto grid max-w-6xl items-stretch gap-10 px-6 py-16 lg:grid-cols-12 lg:py-20">
             <div className="flex flex-col justify-center lg:col-span-6">
               <div className="text-xs font-semibold tracking-wider text-blue-600 uppercase dark:text-blue-400">
-                {isEn
-                  ? 'Commercial Push Gateway · Multi-Pool SMTP Relay'
-                  : isJa
-                    ? '商用マルチチャネル通知 · 冗長 SMTP リレー基盤'
-                    : '商业级多渠道通知网关 · 弹性 SMTP 中继池'}
+                {brandSubtitle ||
+                  (isEn
+                    ? 'Commercial Push Gateway · Multi-Pool SMTP Relay'
+                    : isJa
+                      ? '商用マルチチャネル通知 · 冗長 SMTP リレー基盤'
+                      : '商业级多渠道通知网关 · 弹性 SMTP 中继池')}
               </div>
               <h1 className="mt-3 font-display text-3xl font-bold tracking-tight text-slate-950 [text-wrap:balance] sm:text-4xl lg:text-[42px] lg:leading-[1.14] dark:text-white">
                 {isEn
@@ -693,14 +703,15 @@ Password:      ntf_smtp_dedicated_password (独立 SMTP 专用密码，仅创建
       <footer className="border-t border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950">
         <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-4 px-6 py-8 sm:flex-row sm:items-center">
           <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-display font-bold text-slate-900 dark:text-slate-100">notify</span>
+            <span className="font-display font-bold text-slate-900 dark:text-slate-100">{brandTitle}</span>
             <span aria-hidden="true">·</span>
             <span>
-              {isEn
-                ? 'Self-hosted Multi-Channel Notification & SMTP Relay Gateway'
-                : isJa
-                  ? 'セルフホスト型 マルチチャネル通知・SMTP リレー基盤'
-                  : '私有化商业级多渠道通知与 SMTP 中继网关'}
+              {brandSubtitle ||
+                (isEn
+                  ? 'Self-hosted Multi-Channel Notification & SMTP Relay Gateway'
+                  : isJa
+                    ? 'セルフホスト型 マルチチャネル通知・SMTP リレー基盤'
+                    : '私有化商业级多渠道通知与 SMTP 中继网关')}
             </span>
           </div>
 

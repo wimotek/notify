@@ -360,6 +360,8 @@ func (s *Server) systemDTOLocked() SystemConfigDTO {
 		RedisHasPassword:    hasRedisPass,
 		RedisDB:             s.cfg.Redis.DB,
 		RedisTLS:            s.cfg.Redis.TLS || strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.cfg.Redis.Addr)), "rediss://"),
+		SiteTitle:           func() string { if t := strings.TrimSpace(s.cfg.SiteTitle); t != "" { return t }; return "notify" }(),
+		SiteSubtitle:        strings.TrimSpace(s.cfg.SiteSubtitle),
 		IssuerURL:           s.cfg.IssuerURL,
 		OIDCEnabled:         s.oauthEnabledLocked(),
 		OAuth: OAuthConfigDTO{
@@ -676,6 +678,8 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"initialized":    sys.Initialized,
 		"lockedAt":       sys.LockedAt,
+		"siteTitle":      sys.SiteTitle,
+		"siteSubtitle":   sys.SiteSubtitle,
 		"issuerUrl":      sys.IssuerURL,
 		"tlsMode":        sys.TLSMode,
 		"tlsCertSubject": sys.TLSCertSubject,
@@ -1095,6 +1099,8 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated":            false,
+		"siteTitle":                sys.SiteTitle,
+		"siteSubtitle":             sys.SiteSubtitle,
 		"oauthConfigured":          oauthConfigured,
 		"oauthVerified":            oauthVerified,
 		"oauthEnabled":             oauthEnabled,

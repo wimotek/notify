@@ -34,6 +34,8 @@ interface LoginViewProps {
   setLocale: (l: Locale) => void;
   theme: ThemeMode;
   setTheme: (mode: ThemeMode) => void;
+  siteTitle?: string;
+  siteSubtitle?: string;
   initialPendingOAuth?: PendingOAuthProfile | null;
   onNotify: (type: ToastType, message: string, detail?: string) => void;
   onAuthenticated: (payload: {
@@ -49,6 +51,8 @@ export function LoginView({
   setLocale,
   theme,
   setTheme,
+  siteTitle,
+  siteSubtitle,
   initialPendingOAuth = null,
   onNotify,
   onAuthenticated,
@@ -67,6 +71,8 @@ export function LoginView({
   // wimotek/OAuth popup & activation state (hidden until verified & officially enabled)
   const [oauthEnabled, setOauthEnabled] = useState(false);
   const [ssoLoading, setSsoLoading] = useState(false);
+  const [loadedSiteTitle, setLoadedSiteTitle] = useState('');
+  const [loadedSiteSubtitle, setLoadedSiteSubtitle] = useState('');
   // Cloudflare Turnstile anti-bot state
   const [turnstileEnabled, setTurnstileEnabled] = useState(false);
   const [turnstileSiteKey, setTurnstileSiteKey] = useState('');
@@ -98,6 +104,8 @@ export function LoginView({
         token?: string;
         user?: UserAccount;
         system?: SystemConfig;
+        siteTitle?: string;
+        siteSubtitle?: string;
         oauthEnabled?: boolean;
         turnstile?: { enabled: boolean; siteKey: string };
         pendingOAuth?: PendingOAuthProfile | null;
@@ -106,6 +114,8 @@ export function LoginView({
       setOauthEnabled(Boolean(status.oauthEnabled));
       setTurnstileEnabled(Boolean(status.turnstile?.enabled && status.turnstile?.siteKey));
       setTurnstileSiteKey(status.turnstile?.siteKey || '');
+      if (status.siteTitle) setLoadedSiteTitle(status.siteTitle);
+      if (typeof status.siteSubtitle === 'string') setLoadedSiteSubtitle(status.siteSubtitle);
 
       if (status.authenticated && status.token && status.user) {
         onNotify('success', `Welcome back, ${status.user.displayName}`);
@@ -360,6 +370,9 @@ export function LoginView({
     },
   ];
 
+  const brandTitle = loadedSiteTitle.trim() || siteTitle?.trim() || 'notify';
+  const brandSubtitle = loadedSiteSubtitle.trim() || siteSubtitle?.trim() || '';
+
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {/* Clean single-row header */}
@@ -368,7 +381,7 @@ export function LoginView({
           <div className="flex items-center gap-5 shrink-0">
             <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
               <Activity className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-              <span className="font-display text-base font-bold tracking-tight">notify</span>
+              <span className="font-display text-base font-bold tracking-tight">{brandTitle}</span>
             </div>
             {onBackHome && (
               <button
@@ -410,10 +423,10 @@ export function LoginView({
                 {isZh ? '控制台身份认证' : isJa ? 'コンソール認証' : 'Console Authentication'}
               </div>
               <h1 className="mt-1.5 font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-[26px] dark:text-slate-50">
-                {t.login.title}
+                {isZh ? `登录 ${brandTitle} 控制台` : isJa ? `${brandTitle} コンソールへログイン` : `Sign in to ${brandTitle}`}
               </h1>
               <p className="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                {t.login.subtitle}
+                {brandSubtitle || t.login.subtitle}
               </p>
 
               <form onSubmit={handleSubmit} className="mt-7 space-y-4">

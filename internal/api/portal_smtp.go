@@ -164,10 +164,17 @@ func (s *Server) handlePublicOverview(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	inbound := s.cfg.SMTPInbound
+	siteTitle := strings.TrimSpace(s.cfg.SiteTitle)
+	if siteTitle == "" {
+		siteTitle = "notify"
+	}
+	siteSubtitle := strings.TrimSpace(s.cfg.SiteSubtitle)
 	s.mu.RUnlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"platformName":          "notify",
+		"platformName":          siteTitle,
+		"siteTitle":             siteTitle,
+		"siteSubtitle":          siteSubtitle,
 		"activeChannelCount":    activeChannels,
 		"supportedChannelCount": 10,
 		"healthyRelayCount":     healthyRelays,

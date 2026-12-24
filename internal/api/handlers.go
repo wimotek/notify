@@ -1484,6 +1484,8 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req struct {
+			SiteTitle           *string           `json:"siteTitle"`
+			SiteSubtitle        *string           `json:"siteSubtitle"`
 			IssuerURL           *string           `json:"issuerUrl"`
 			RedisAddr           *string           `json:"redisAddr"`
 			RedisUsername       *string           `json:"redisUsername"`
@@ -1504,6 +1506,16 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Lock()
+		if req.SiteTitle != nil {
+			trimmed := strings.TrimSpace(*req.SiteTitle)
+			if trimmed == "" {
+				trimmed = "notify"
+			}
+			s.cfg.SiteTitle = trimmed
+		}
+		if req.SiteSubtitle != nil {
+			s.cfg.SiteSubtitle = strings.TrimSpace(*req.SiteSubtitle)
+		}
 		if req.IssuerURL != nil && strings.TrimSpace(*req.IssuerURL) != "" {
 			s.cfg.IssuerURL = strings.TrimRight(strings.TrimSpace(*req.IssuerURL), "/")
 		}

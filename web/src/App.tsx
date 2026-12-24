@@ -85,6 +85,8 @@ export default function App() {
   const [bootLoading, setBootLoading] = useState(true);
   const [initialized, setInitialized] = useState(false);
   const [defaultIssuerUrl, setDefaultIssuerUrl] = useState('');
+  const [siteTitle, setSiteTitle] = useState('notify');
+  const [siteSubtitle, setSiteSubtitle] = useState('');
 
   const [publicView, setPublicView] = useState<'landing' | 'login'>('landing');
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
@@ -115,6 +117,12 @@ export default function App() {
 
   const t = getDict(locale);
   const isAdmin = currentUser?.role === 'super_admin' || currentUser?.role === 'admin';
+  const effectiveSiteTitle = (system?.siteTitle || siteTitle || 'notify').trim() || 'notify';
+  const effectiveSiteSubtitle = (system?.siteSubtitle ?? siteSubtitle ?? '').trim();
+
+  useEffect(() => {
+    document.title = effectiveSiteSubtitle ? `${effectiveSiteTitle} — ${effectiveSiteSubtitle}` : effectiveSiteTitle;
+  }, [effectiveSiteTitle, effectiveSiteSubtitle]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -286,11 +294,15 @@ export default function App() {
       try {
         const status = await apiRequest<{
           initialized: boolean;
+          siteTitle?: string;
+          siteSubtitle?: string;
           issuerUrl: string;
         }>('/api/setup/status');
         if (cancelled) return;
         setInitialized(status.initialized);
         setDefaultIssuerUrl(status.issuerUrl || window.location.origin);
+        if (status.siteTitle) setSiteTitle(status.siteTitle);
+        if (typeof status.siteSubtitle === 'string') setSiteSubtitle(status.siteSubtitle);
 
         if (status.initialized) {
           const authStatus = await apiRequest<{
@@ -298,9 +310,13 @@ export default function App() {
             token?: string;
             user?: UserAccount;
             system?: SystemConfig;
+            siteTitle?: string;
+            siteSubtitle?: string;
             pendingOAuth?: PendingOAuthProfile | null;
           }>('/api/auth/status');
           if (cancelled) return;
+          if (authStatus.siteTitle) setSiteTitle(authStatus.siteTitle);
+          if (typeof authStatus.siteSubtitle === 'string') setSiteSubtitle(authStatus.siteSubtitle);
           if (authStatus.authenticated && authStatus.token && authStatus.user) {
             setAuthToken(authStatus.token);
             setCurrentUser(authStatus.user);
@@ -431,6 +447,8 @@ export default function App() {
             setLocale={setLocale}
             theme={theme}
             setTheme={setTheme}
+            siteTitle={effectiveSiteTitle}
+            siteSubtitle={effectiveSiteSubtitle}
             onOpenLogin={() => setPublicView('login')}
             onNotify={notify}
           />
@@ -440,6 +458,8 @@ export default function App() {
             setLocale={setLocale}
             theme={theme}
             setTheme={setTheme}
+            siteTitle={effectiveSiteTitle}
+            siteSubtitle={effectiveSiteSubtitle}
             initialPendingOAuth={initialPendingOAuth}
             onNotify={notify}
             onAuthenticated={handleAuthenticated}
@@ -494,9 +514,11 @@ export default function App() {
         }`}
       >
         <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
-          <div className="flex items-center gap-2">
-            <Activity className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-            <span className="font-display text-base font-bold tracking-tight whitespace-nowrap">notify</span>
+          <div className="flex min-w-0 items-center gap-2">
+            <Activity className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+            <span className="truncate font-display text-base font-bold tracking-tight whitespace-nowrap">
+              {effectiveSiteTitle}
+            </span>
           </div>
           <button
             type="button"
@@ -564,7 +586,9 @@ export default function App() {
               <Menu className="h-4 w-4" />
             </button>
             <div className="flex min-w-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span className="hidden font-medium text-slate-900 sm:inline dark:text-slate-100">notify</span>
+              <span className="hidden max-w-[180px] truncate font-medium text-slate-900 sm:inline dark:text-slate-100">
+                {effectiveSiteTitle}
+              </span>
               <span aria-hidden="true" className="hidden sm:inline">/</span>
               <span className="truncate font-semibold text-slate-900 dark:text-slate-100">{activeNavLabel}</span>
             </div>
