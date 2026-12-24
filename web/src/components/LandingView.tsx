@@ -80,13 +80,14 @@ const DEFAULT_GROUPS: PublicOverview['groups'] = [
     dailyQuota: 1000,
     monthlyQuota: 25000,
     rateLimitPerMin: 60,
-    allowedChannels: ['smtp', 'wecom', 'dingtalk', 'feishu', 'telegram', 'webhook', 'slack', 'bark', 'pushplus', 'webpush'],
+    allowedChannels: ['smtp', 'wecom', 'wecom_app', 'dingtalk', 'feishu', 'telegram', 'webhook', 'slack', 'bark', 'pushplus', 'webpush'],
   },
 ];
 
 const SUPPORTED_CHANNELS: Array<{ type: ChannelType; proto: string }> = [
   { type: 'smtp', proto: 'STARTTLS / SMTPS 多池中继' },
-  { type: 'wecom', proto: 'HTTPS 群机器人 Markdown' },
+  { type: 'wecom', proto: '群机器人 Bot Key' },
+  { type: 'wecom_app', proto: '自建应用消息 (90236)' },
   { type: 'dingtalk', proto: 'HMAC-SHA256 加签机器人' },
   { type: 'feishu', proto: 'Interactive Card Webhook' },
   { type: 'webpush', proto: 'RFC 8291 / VAPID 浏览器与手机推送' },

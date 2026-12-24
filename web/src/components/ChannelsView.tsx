@@ -24,6 +24,7 @@ interface ChannelsViewProps {
 
 const ALL_TYPES: ChannelType[] = [
   'wecom',
+  'wecom_app',
   'dingtalk',
   'feishu',
   'telegram',
@@ -271,6 +272,12 @@ export function ChannelsView({
             ) : visible.map((ch) => {
               const cfg = ch.config || {};
               const endpointSummary =
+                (ch.type === 'wecom' && cfg.botKey
+                  ? `Bot Key: ${cfg.botKey.length > 10 ? `${cfg.botKey.slice(0, 4)}…${cfg.botKey.slice(-4)}` : cfg.botKey}`
+                  : '') ||
+                (ch.type === 'wecom_app' && (cfg.corpId || cfg.agentId)
+                  ? `Corp: ${cfg.corpId || '-'} · Agent: ${cfg.agentId || '-'} · To: ${cfg.toUser || '@all'}`
+                  : '') ||
                 cfg.webhookUrl ||
                 cfg.url ||
                 cfg.endpoint ||
@@ -406,6 +413,17 @@ export function ChannelsView({
                   <p className="mt-0.5 text-[11px] leading-relaxed text-blue-800/90 dark:text-blue-300/90">
                     {getSchemaGuide(activeSchema, locale)}
                   </p>
+                  {activeSchema.docUrl && activeSchema.docUrl.startsWith('https://') && (
+                    <a
+                      href={activeSchema.docUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-1 inline-block text-[11px] font-medium text-blue-700 underline underline-offset-2 hover:text-blue-900 dark:text-blue-300 dark:hover:text-blue-100"
+                    >
+                      {isZh ? '查看官方文档：' : 'Docs: '}
+                      {activeSchema.docUrl}
+                    </a>
+                  )}
                 </div>
               </div>
 

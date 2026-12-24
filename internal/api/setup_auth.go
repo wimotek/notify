@@ -861,7 +861,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		DailyQuota:      0,
 		MonthlyQuota:    0,
 		RateLimitPerMin: 0,
-		AllowedChannels: []string{"smtp", "webhook", "wecom", "dingtalk", "feishu", "telegram", "slack", "bark", "pushplus", "webpush"},
+		AllowedChannels: []string{"smtp", "webhook", "wecom", "wecom_app", "dingtalk", "feishu", "telegram", "slack", "bark", "pushplus", "webpush"},
 		Locked:          true,
 		CreatedAt:       now,
 	}

@@ -2080,7 +2080,16 @@ func (s *Server) executeDispatchForActorEx(ctx context.Context, actor StoredUser
 						} else {
 							effectiveCfg["channel"] = personalTarget
 						}
-					case "wecom", "dingtalk", "feishu":
+					case "wecom":
+						if strings.HasPrefix(personalTarget, "http://") || strings.HasPrefix(personalTarget, "https://") {
+							effectiveCfg["webhookUrl"] = personalTarget
+							delete(effectiveCfg, "botKey")
+						} else {
+							effectiveCfg["botKey"] = personalTarget
+						}
+					case "wecom_app":
+						effectiveCfg["toUser"] = personalTarget
+					case "dingtalk", "feishu":
 						if strings.HasPrefix(personalTarget, "http://") || strings.HasPrefix(personalTarget, "https://") {
 							effectiveCfg["webhookUrl"] = personalTarget
 						}

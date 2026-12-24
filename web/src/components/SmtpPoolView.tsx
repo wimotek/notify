@@ -97,6 +97,7 @@ const PROVIDER_PRESETS = {
 
 const NON_SMTP_ALERT_CHANNELS: ChannelType[] = [
   'wecom',
+  'wecom_app',
   'dingtalk',
   'feishu',
   'telegram',

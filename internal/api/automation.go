@@ -676,7 +676,8 @@ func buildOfficialServices(nowISO string) []StoredService {
 				EndpointPath: "/v1/actions/send_chat_bot", HTTPMethod: "POST",
 				ConfigSchema: []ServiceFieldSchema{
 					{Key: "channelType", LabelZh: "目标机器人渠道", LabelEn: "Bot Channel", Type: "select", DefaultValue: "wecom", Options: []ServiceFieldOption{
-						{Value: "wecom", LabelZh: "企业微信", LabelEn: "WeCom"},
+						{Value: "wecom", LabelZh: "企业微信群机器人", LabelEn: "WeCom Bot"},
+						{Value: "wecom_app", LabelZh: "企业微信应用消息", LabelEn: "WeCom App"},
 						{Value: "dingtalk", LabelZh: "钉钉", LabelEn: "DingTalk"},
 						{Value: "feishu", LabelZh: "飞书 / Lark", LabelEn: "Feishu"},
 						{Value: "telegram", LabelZh: "Telegram", LabelEn: "Telegram"},

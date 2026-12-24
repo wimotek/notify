@@ -16,10 +16,134 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 var httpClient = &http.Client{Timeout: 8 * time.Second}
+
+type wecomTokenCacheEntry struct {
+	token     string
+	expiresAt time.Time
+}
+
+var (
+	wecomTokenMu    sync.Mutex
+	wecomTokenCache = map[string]wecomTokenCacheEntry{}
+)
+
+func extractWeComBotKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		if k := strings.TrimSpace(u.Query().Get("key")); k != "" {
+			return k
+		}
+	}
+	return trimmed
+}
+
+func checkWeComAPIError(rawBody []byte) error {
+	if len(rawBody) == 0 {
+		return nil
+	}
+	var res struct {
+		ErrCode int    `json:"errcode"`
+		ErrMsg  string `json:"errmsg"`
+	}
+	if err := json.Unmarshal(rawBody, &res); err == nil && res.ErrCode != 0 {
+		return fmt.Errorf("wecom api error %d: %s", res.ErrCode, res.ErrMsg)
+	}
+	return nil
+}
+
+func getWeComAppAccessToken(ctx context.Context, corpID, corpSecret string) (string, error) {
+	sum := sha256.Sum256([]byte(corpID + "\x00" + corpSecret))
+	cacheKey := hex.EncodeToString(sum[:])
+
+	wecomTokenMu.Lock()
+	if entry, ok := wecomTokenCache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+		tok := entry.token
+		wecomTokenMu.Unlock()
+		return tok, nil
+	}
+	wecomTokenMu.Unlock()
+
+	q := url.Values{}
+	q.Set("corpid", corpID)
+	q.Set("corpsecret", corpSecret)
+	tokenURL := "https://qyapi.weixin.qq.com/cgi-bin/gettoken?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("wecom gettoken HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var payload struct {
+		ErrCode     int    `json:"errcode"`
+		ErrMsg      string `json:"errmsg"`
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", fmt.Errorf("wecom gettoken invalid JSON: %w", err)
+	}
+	if payload.ErrCode != 0 || payload.AccessToken == "" {
+		return "", fmt.Errorf("wecom gettoken failed (%d): %s", payload.ErrCode, payload.ErrMsg)
+	}
+	ttl := payload.ExpiresIn - 120
+	if ttl < 60 {
+		ttl = 60
+	}
+	wecomTokenMu.Lock()
+	wecomTokenCache[cacheKey] = wecomTokenCacheEntry{
+		token:     payload.AccessToken,
+		expiresAt: time.Now().Add(time.Duration(ttl) * time.Second),
+	}
+	wecomTokenMu.Unlock()
+	return payload.AccessToken, nil
+}
+
+func sendWeComJSON(ctx context.Context, targetURL string, payload map[string]any) error {
+	if err := ValidatePublicURL(targetURL); err != nil {
+		return fmt.Errorf("ssrf guard: %w", err)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 300 {
+		if snippet := strings.TrimSpace(string(raw)); snippet != "" {
+			return fmt.Errorf("upstream returned HTTP %d: %s", resp.StatusCode, snippet)
+		}
+		return fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+	}
+	return checkWeComAPIError(raw)
+}
 
 // ValidatePublicURL blocks loopback, link-local, and private RFC1918 addresses to prevent SSRF.
 func ValidatePublicURL(raw string) error {
@@ -109,9 +233,21 @@ func DispatchChannel(ctx context.Context, chType string, cfg map[string]string, 
 	}
 	switch chType {
 	case "wecom":
-		target := strings.TrimSpace(cfg["webhookUrl"])
+		botKey := extractWeComBotKey(cfg["botKey"])
+		target := ""
+		if botKey != "" {
+			target = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + url.QueryEscape(botKey)
+		} else if rawURL := strings.TrimSpace(cfg["webhookUrl"]); rawURL != "" {
+			if k := extractWeComBotKey(rawURL); k != "" && !strings.HasPrefix(k, "http") {
+				target = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + url.QueryEscape(k)
+			} else {
+				target = rawURL
+			}
+		} else if strings.TrimSpace(secret) != "" {
+			target = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + url.QueryEscape(extractWeComBotKey(secret))
+		}
 		if target == "" {
-			return errors.New("WeCom webhookUrl is not configured")
+			return errors.New("WeCom botKey is not configured")
 		}
 		payload := map[string]any{
 			"msgtype": "markdown",
@@ -119,7 +255,68 @@ func DispatchChannel(ctx context.Context, chType string, cfg map[string]string, 
 				"content": fmt.Sprintf("### %s\n%s", title, content),
 			},
 		}
-		return sendJSONRequest(ctx, http.MethodPost, target, "", payload)
+		return sendWeComJSON(ctx, target, payload)
+
+	case "wecom_app":
+		corpID := strings.TrimSpace(cfg["corpId"])
+		agentIDStr := strings.TrimSpace(cfg["agentId"])
+		corpSecret := strings.TrimSpace(secret)
+		if corpID == "" || agentIDStr == "" || corpSecret == "" {
+			return errors.New("WeCom App requires corpId, agentId, and corpSecret")
+		}
+		agentID, err := strconv.ParseInt(agentIDStr, 10, 64)
+		if err != nil {
+			return fmt.Errorf("WeCom App agentId must be numeric: %w", err)
+		}
+		accessToken, err := getWeComAppAccessToken(ctx, corpID, corpSecret)
+		if err != nil {
+			return err
+		}
+		toUser := strings.TrimSpace(cfg["toUser"])
+		toParty := strings.TrimSpace(cfg["toParty"])
+		toTag := strings.TrimSpace(cfg["toTag"])
+		if toUser == "" && toParty == "" && toTag == "" {
+			toUser = "@all"
+		}
+		msgType := strings.ToLower(strings.TrimSpace(cfg["msgType"]))
+		payload := map[string]any{
+			"agentid": agentID,
+		}
+		if toUser != "" {
+			payload["touser"] = toUser
+		}
+		if toParty != "" {
+			payload["toparty"] = toParty
+		}
+		if toTag != "" {
+			payload["totag"] = toTag
+		}
+		switch msgType {
+		case "markdown":
+			payload["msgtype"] = "markdown"
+			payload["markdown"] = map[string]any{
+				"content": fmt.Sprintf("### %s\n%s", title, content),
+			}
+		case "textcard":
+			cardURL := strings.TrimSpace(cfg["clickUrl"])
+			if cardURL == "" {
+				cardURL = "https://developer.work.weixin.qq.com"
+			}
+			payload["msgtype"] = "textcard"
+			payload["textcard"] = map[string]any{
+				"title":       title,
+				"description": content,
+				"url":         cardURL,
+				"btntxt":      "查看详情",
+			}
+		default:
+			payload["msgtype"] = "text"
+			payload["text"] = map[string]any{
+				"content": fmt.Sprintf("%s\n%s", title, content),
+			}
+		}
+		target := "https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token=" + url.QueryEscape(accessToken)
+		return sendWeComJSON(ctx, target, payload)
 
 	case "dingtalk":
 		target := strings.TrimSpace(cfg["webhookUrl"])

@@ -7,6 +7,7 @@ export type ChannelType =
   | 'smtp'
   | 'webhook'
   | 'wecom'
+  | 'wecom_app'
   | 'dingtalk'
   | 'feishu'
   | 'telegram'

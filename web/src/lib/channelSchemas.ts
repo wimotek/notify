@@ -33,47 +33,134 @@ export interface ChannelFormSchema {
   guideZh: string;
   guideEn: string;
   guideJa: string;
+  docUrl?: string;
   fields: ChannelFieldSpec[];
   secret: ChannelSecretSpec | null;
+}
+
+export function extractWeComBotKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const key = parsed.searchParams.get('key');
+    if (key && key.trim()) return key.trim();
+  } catch {
+    // plain key string
+  }
+  return trimmed;
 }
 
 export const CHANNEL_FORM_SCHEMAS: Record<ChannelType, ChannelFormSchema> = {
   wecom: {
     type: 'wecom',
-    namePlaceholderZh: '例如：企业微信生产告警群',
-    namePlaceholderEn: 'e.g. WeCom Production Alerts',
-    guideZh: '在企业微信群中添加自定义机器人，复制完整 Webhook URL 粘贴至下方即可发送 Markdown 告警。',
-    guideEn: 'Add a custom group bot in WeCom and paste its full Webhook URL below for Markdown alert delivery.',
-    guideJa: 'WeCom グループにカスタムボットを追加し、Webhook URL を貼り付けてください。',
+    namePlaceholderZh: 'WeCom 通知',
+    namePlaceholderEn: 'WeCom Notification',
+    guideZh: '只需填写企业微信群机器人的 Bot Key（Webhook URL 中 key= 后面的值）；如粘贴完整 URL 将自动提取 Key。',
+    guideEn: 'Enter only your WeCom group robot Bot Key (the value after key= in the Webhook URL). Pasting a full URL auto-extracts the key.',
+    guideJa: 'WeCom グループボットの Bot Key のみを入力してください（フル URL 貼り付け時は自動抽出）。',
+    docUrl: 'https://work.weixin.qq.com/api/doc/90000/90136/91770',
     fields: [
       {
-        key: 'webhookUrl',
-        labelZh: '企业微信 Webhook 地址',
-        labelEn: 'WeCom Webhook URL',
-        labelJa: 'WeCom Webhook URL',
-        placeholderZh: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx',
-        placeholderEn: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx',
+        key: 'botKey',
+        labelZh: 'WeCom Bot Key',
+        labelEn: 'WeCom Bot Key',
+        labelJa: 'WeCom Bot Key',
+        placeholderZh: 'ef0c2181-a176-48e6-94cb-b892a7e706d6',
+        placeholderEn: 'ef0c2181-a176-48e6-94cb-b892a7e706d6',
         defaultValue: '',
         required: true,
-        inputType: 'url',
-      },
-      {
-        key: 'mentionedMobileList',
-        labelZh: '@提醒手机号（可选，逗号分隔）',
-        labelEn: 'Mention Mobiles (optional, comma-separated)',
-        labelJa: 'メンション電話番号（任意、カンマ区切り）',
-        placeholderZh: '@all 或 13800138000,13900139000',
-        placeholderEn: '@all or 13800138000,13900139000',
-        defaultValue: '',
         inputType: 'text',
       },
     ],
+    secret: null,
+  },
+  wecom_app: {
+    type: 'wecom_app',
+    namePlaceholderZh: '例如：企业微信自建应用告警',
+    namePlaceholderEn: 'e.g. WeCom App Alerts',
+    guideZh: '使用企业微信自建应用 API 发送消息：服务端自动调用 gettoken 缓存 access_token，再调用 message/send 推送给指定成员、部门或标签。',
+    guideEn: 'Uses the WeCom Corp App API (gettoken + message/send). Server caches access_token automatically and pushes to users, departments, or tags.',
+    guideJa: 'WeCom アプリ API（gettoken + message/send）でメンバー・部門・タグへ通知します。',
+    docUrl: 'https://developer.work.weixin.qq.com/document/path/90236',
+    fields: [
+      {
+        key: 'corpId',
+        labelZh: '企业 ID (corpid)',
+        labelEn: 'Corp ID (corpid)',
+        labelJa: '企業 ID (corpid)',
+        placeholderZh: 'ww1234567890abcdef',
+        placeholderEn: 'ww1234567890abcdef',
+        defaultValue: '',
+        required: true,
+        inputType: 'text',
+      },
+      {
+        key: 'agentId',
+        labelZh: '应用 ID (agentid)',
+        labelEn: 'Agent ID (agentid)',
+        labelJa: 'エージェント ID (agentid)',
+        placeholderZh: '1000002',
+        placeholderEn: '1000002',
+        defaultValue: '',
+        required: true,
+        inputType: 'text',
+      },
+      {
+        key: 'toUser',
+        labelZh: '接收成员 UserID (touser，多个用 | 分隔)',
+        labelEn: 'To User IDs (touser, pipe-separated)',
+        labelJa: '送信先ユーザー ID (touser)',
+        placeholderZh: '@all 或 ZhangSan|LiSi',
+        placeholderEn: '@all or ZhangSan|LiSi',
+        defaultValue: '@all',
+        inputType: 'text',
+        helpZh: '留空或填 @all 表示向应用可见范围内全体成员发送；也可填写指定部门/标签。',
+        helpEn: 'Leave blank or use @all to notify all visible members, or specify UserIDs separated by |.',
+      },
+      {
+        key: 'toParty',
+        labelZh: '部门 ID (toparty，可选，多个用 | 分隔)',
+        labelEn: 'To Party IDs (toparty, optional)',
+        labelJa: '部門 ID (toparty、任意)',
+        placeholderZh: '例如：1|2',
+        placeholderEn: 'e.g. 1|2',
+        defaultValue: '',
+        inputType: 'text',
+      },
+      {
+        key: 'toTag',
+        labelZh: '标签 ID (totag，可选，多个用 | 分隔)',
+        labelEn: 'To Tag IDs (totag, optional)',
+        labelJa: 'タグ ID (totag、任意)',
+        placeholderZh: '例如：1|2',
+        placeholderEn: 'e.g. 1|2',
+        defaultValue: '',
+        inputType: 'text',
+      },
+      {
+        key: 'msgType',
+        labelZh: '消息类型 (msgtype)',
+        labelEn: 'Message Type (msgtype)',
+        labelJa: 'メッセージ形式 (msgtype)',
+        placeholderZh: 'text',
+        placeholderEn: 'text',
+        defaultValue: 'text',
+        inputType: 'select',
+        options: [
+          { value: 'text', labelZh: '文本消息 (text，兼容性最佳)', labelEn: 'Text (text, best compatibility)' },
+          { value: 'markdown', labelZh: 'Markdown (仅企业微信端可见)', labelEn: 'Markdown (WeCom client only)' },
+          { value: 'textcard', labelZh: '文本卡片 (textcard)', labelEn: 'Text Card (textcard)' },
+        ],
+      },
+    ],
     secret: {
-      labelZh: '附加访问密钥（可选，Key 已包含在 URL 中时留空）',
-      labelEn: 'Optional Secret / Key Override',
-      labelJa: '追加シークレット（任意）',
-      placeholderZh: '留空即可',
-      placeholderEn: 'Leave blank if included in URL',
+      labelZh: '应用 Secret (corpsecret)',
+      labelEn: 'App Secret (corpsecret)',
+      labelJa: 'アプリ Secret (corpsecret)',
+      placeholderZh: '在企业微信管理后台自建应用详情中查看',
+      placeholderEn: 'App secret from WeCom admin console',
+      requiredOnCreate: true,
     },
   },
   dingtalk: {
@@ -494,6 +581,12 @@ export function hydrateFieldValuesFromConfig(
       out[key] = src[key];
     }
   }
+  if (type === 'wecom' && !out.botKey && typeof src.webhookUrl === 'string' && src.webhookUrl.trim()) {
+    const extracted = extractWeComBotKey(src.webhookUrl);
+    if (extracted && !extracted.includes('***')) {
+      out.botKey = extracted;
+    }
+  }
   return out;
 }
 
@@ -545,8 +638,16 @@ export function validateChannelForm(params: {
           };
         }
       }
-      config[field.key] = raw;
+      config[field.key] = params.type === 'wecom' && field.key === 'botKey' ? extractWeComBotKey(raw) : raw;
     }
+  }
+
+  if (params.type === 'wecom_app' && config.agentId && !/^\d+$/.test(config.agentId)) {
+    return {
+      valid: false,
+      error: isZh ? '应用 ID (agentid) 必须为纯数字' : 'Agent ID (agentid) must be numeric',
+      config: {},
+    };
   }
 
   if (

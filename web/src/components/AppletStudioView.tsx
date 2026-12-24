@@ -71,7 +71,8 @@ const DEFAULT_CALENDAR_CONFIG: CalendarScheduleConfig = {
 const ALL_CHANNEL_OPTIONS = [
   { id: 'smtp', zh: 'SMTP 邮件', en: 'SMTP Email' },
   { id: 'webpush', zh: 'Web Push', en: 'Web Push' },
-  { id: 'wecom', zh: '企业微信', en: 'WeCom' },
+  { id: 'wecom', zh: '企业微信群机器人', en: 'WeCom Bot' },
+  { id: 'wecom_app', zh: '企业微信应用消息', en: 'WeCom App' },
   { id: 'dingtalk', zh: '钉钉', en: 'DingTalk' },
   { id: 'feishu', zh: '飞书', en: 'Feishu' },
   { id: 'telegram', zh: 'Telegram', en: 'Telegram' },

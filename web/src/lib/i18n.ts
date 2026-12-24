@@ -25,11 +25,18 @@ export const CHANNEL_META: Record<
     hint: 'JSON POST with X-Notify-Signature-256 verification',
   },
   wecom: {
-    labelZh: '企业微信机器人',
+    labelZh: '企业微信群机器人',
     labelEn: 'WeCom Bot',
-    labelJa: 'WeCom ボット',
-    protocol: 'HTTPS Webhook',
-    hint: 'Enterprise WeChat group markdown & alert delivery',
+    labelJa: 'WeCom グループボット',
+    protocol: 'Bot Key',
+    hint: 'One-parameter WeCom group robot via Bot Key',
+  },
+  wecom_app: {
+    labelZh: '企业微信应用消息',
+    labelEn: 'WeCom App Message',
+    labelJa: 'WeCom アプリ通知',
+    protocol: 'Corp API (90236)',
+    hint: 'Send WeCom app messages via corpid, corpsecret, and agentid',
   },
   dingtalk: {
     labelZh: '钉钉机器人',

@@ -39,6 +39,7 @@ const CHANNEL_TYPES: ChannelType[] = [
   'smtp',
   'webhook',
   'wecom',
+  'wecom_app',
   'dingtalk',
   'feishu',
   'telegram',
