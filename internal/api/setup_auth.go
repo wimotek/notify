@@ -367,7 +367,7 @@ func (s *Server) systemDTOLocked() SystemConfigDTO {
 		OAuth: OAuthConfigDTO{
 			Issuer:                   s.cfg.OAuthIssuer,
 			ClientID:                 s.cfg.OAuthClientID,
-			HasClientSecret:          s.cfg.OAuthClientSecret != "",
+			HasClientSecret:          strings.TrimSpace(s.cfg.OAuthClientSecret) != "",
 			RedirectURI:              s.cfg.OAuthRedirectURI,
 			AllowNewUserRegistration: s.cfg.AllowNewUserReg,
 			Verified:                 s.cfg.OAuthVerified,

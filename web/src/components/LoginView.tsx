@@ -551,9 +551,6 @@ export function LoginView({
                       <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
                       {ssoLoading ? t.common.loading : t.login.ssoButton}
                     </button>
-                    <p className="mt-2 text-center text-xs text-slate-500 dark:text-slate-400">
-                      {t.login.ssoPopupHint}
-                    </p>
                   </div>
                 </>
               )}

@@ -681,23 +681,43 @@ export function SystemView({ locale, system, backups, onRefresh, onNotify }: Sys
           </div>
 
           <div>
-            <label htmlFor="oauth-client-secret" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-              OAUTH_CLIENT_SECRET{' '}
-              <span className="font-normal text-slate-500 dark:text-slate-400">
-                ({system.oauth?.hasClientSecret ? 'Configured on server — leave blank to keep' : 'Optional / recommended server secret'})
-              </span>
-            </label>
+            <div className="mb-1.5 flex flex-wrap items-center gap-2">
+              <label htmlFor="oauth-client-secret" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                OAUTH_CLIENT_SECRET
+              </label>
+              {system.oauth?.hasClientSecret ? (
+                <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-400">
+                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                  {t.system.oauthSecretConfigured}
+                </span>
+              ) : (
+                <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                  {t.system.oauthSecretNotConfigured}
+                </span>
+              )}
+            </div>
             <input
               id="oauth-client-secret"
               type="password"
+              autoComplete="new-password"
               value={oauthClientSecret}
               onChange={(e) => {
                 setOauthClientSecret(e.target.value);
                 clearTransientLinkTest();
               }}
-              placeholder={system.oauth?.hasClientSecret ? '••••••••••••••••' : 'Set via Secrets or enter here'}
+              placeholder={
+                system.oauth?.hasClientSecret
+                  ? t.system.oauthSecretKeepPlaceholder
+                  : t.system.oauthSecretEmptyPlaceholder
+              }
               className={`${inputBase} font-mono`}
             />
+            {system.oauth?.hasClientSecret && (
+              <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>{t.system.oauthSecretSavedHint}</span>
+              </p>
+            )}
           </div>
 
           <div>

@@ -164,15 +164,29 @@ func (c *Client) ExchangeCode(ctx context.Context, code, codeVerifier string) (s
 	}
 	defer resp.Body.Close()
 
+	bodyBuf := make([]byte, 4096)
+	n, _ := resp.Body.Read(bodyBuf)
+	rawBody := strings.TrimSpace(string(bodyBuf[:n]))
+
 	var payload struct {
-		AccessToken string `json:"access_token"`
-		Error       string `json:"error"`
+		AccessToken      string `json:"access_token"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return "", err
-	}
+	_ = json.Unmarshal([]byte(rawBody), &payload)
 	if resp.StatusCode != http.StatusOK || payload.AccessToken == "" {
-		return "", fmt.Errorf("token exchange failed: %s", payload.Error)
+		reason := payload.ErrorDescription
+		if reason == "" {
+			reason = payload.Error
+		}
+		if reason == "" && rawBody != "" {
+			if len(rawBody) > 160 {
+				reason = rawBody[:160]
+			} else {
+				reason = rawBody
+			}
+		}
+		return "", fmt.Errorf("token exchange failed (HTTP %d): %s", resp.StatusCode, reason)
 	}
 	return payload.AccessToken, nil
 }

@@ -28,6 +28,18 @@ func normalizeRedirectURI(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
+func isMaskedSecretPlaceholder(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for _, r := range raw {
+		if r != '•' && r != '*' {
+			return false
+		}
+	}
+	return true
+}
+
 func isSecureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
@@ -706,7 +718,7 @@ func (s *Server) applyOAuthPatchLocked(oauthPatch *oauthConfigPatch) bool {
 	}
 	if oauthPatch.ClientSecret != nil {
 		next := strings.TrimSpace(*oauthPatch.ClientSecret)
-		if next != "" && next != "••••••••" {
+		if next != "" && !isMaskedSecretPlaceholder(next) {
 			if next != s.cfg.OAuthClientSecret {
 				changed = true
 			}
@@ -935,6 +947,9 @@ func (s *Server) handleSystemOAuthTest(w http.ResponseWriter, r *http.Request) {
 									reason = ep.Error
 								}
 								detail = fmt.Sprintf("HTTP %d — %s", pResp.StatusCode, reason)
+							}
+							if strings.Contains(strings.ToLower(detail), "invalid client_id or redirect_uri") {
+								detail += fmt.Sprintf(" — 请在 %s 应用 (%s) 回调白名单中精确添加 %s", issuer, clientID, redirectURI)
 							}
 							result.Checks = append(result.Checks, OAuthTestCheck{Name: "Authorization Link Probe", Ok: false, Detail: detail})
 							result.Error = detail
