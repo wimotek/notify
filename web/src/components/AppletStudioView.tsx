@@ -34,11 +34,12 @@ import type {
   CalendarScheduleConfig,
   ServiceCapabilityDef,
   ServiceDefinition,
+  ServiceFieldSchema,
   ServiceVisibility,
 } from '../types/automation';
 import type { Locale, ToastType } from '../types/notify';
 import { apiRequest } from '../lib/api';
-import { describeScheduleHuman } from '../lib/lunarCalendar';
+import { computeNextCalendarOccurrences, describeScheduleHuman } from '../lib/lunarCalendar';
 import { createDefaultAppletQuota } from '../lib/presetCatalog';
 import { CalendarScheduleEditor } from './CalendarScheduleEditor';
 import { renderServiceIcon } from './ServiceStoreView';
@@ -82,15 +83,32 @@ const ALL_CHANNEL_OPTIONS = [
   { id: 'webhook', zh: 'Webhook', en: 'Webhook' },
 ];
 
+function isCalendarScheduleCapability(
+  cap?: ServiceCapabilityDef | null,
+  capabilityId?: string
+): boolean {
+  const id = cap?.id || capabilityId || '';
+  if (id === 'calendar_schedule' || id === 'calendar_reminder_trigger') return true;
+  return Boolean(cap?.configSchema?.some((f) => f.type === 'calendar_schedule'));
+}
+
 function buildDefaultConfig(cap?: ServiceCapabilityDef): Record<string, unknown> {
   if (!cap) return {};
-  if (cap.id === 'calendar_schedule') {
-    return { schedule: { ...DEFAULT_CALENDAR_CONFIG } };
+  if (isCalendarScheduleCapability(cap)) {
+    const today = new Date();
+    const todayYmd = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    return { schedule: { ...DEFAULT_CALENDAR_CONFIG, onceDate: todayYmd } };
   }
   const cfg: Record<string, unknown> = {};
   for (const field of cap.configSchema) {
     if (field.defaultValue !== undefined) {
       cfg[field.key] = field.defaultValue;
+    } else if (field.type === 'select' && field.options && field.options.length > 0) {
+      cfg[field.key] = field.options[0].value;
+    } else if (field.type === 'boolean') {
+      cfg[field.key] = false;
+    } else if (field.type === 'channels' || field.key === 'channels') {
+      cfg[field.key] = [];
     }
   }
   return cfg;
@@ -177,6 +195,14 @@ export function AppletStudioView({
   const [publishDesc, setPublishDesc] = useState('');
   const [publishVis, setPublishVis] = useState<ServiceVisibility>('shared');
   const [publishing, setPublishing] = useState(false);
+
+  // In-app delete confirmation state (avoids blocked window.confirm)
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: 'applet'; item: AppletDefinition }
+    | { kind: 'template'; item: AppletTemplate }
+    | null
+  >(null);
+  const [deleting, setDeleting] = useState(false);
 
   const triggerServices = useMemo(
     () => services.filter((s) => s.capabilities.some((c) => c.type === 'trigger')),
@@ -547,11 +573,11 @@ export function AppletStudioView({
         body: {
           triggerPayload: {
             title:
-              applet.trigger.capabilityId === 'calendar_schedule'
+              isCalendarScheduleCapability(null, applet.trigger.capabilityId)
                 ? sched?.reminderTitle || applet.name
                 : `[试运行] ${applet.name}`,
             content:
-              applet.trigger.capabilityId === 'calendar_schedule'
+              isCalendarScheduleCapability(null, applet.trigger.capabilityId)
                 ? sched?.reminderContent || '定时日程触发测试'
                 : '由应用编排手动触发测试，验证各步骤联动与额度统计。',
           },
@@ -607,13 +633,26 @@ export function AppletStudioView({
     }
   };
 
-  const handleDeleteApplet = async (applet: AppletDefinition) => {
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
     try {
-      await apiRequest(`/api/applets/${applet.id}`, { method: 'DELETE' });
-      onNotify('info', isEn ? `Deleted "${applet.name}"` : `已删除应用「${applet.name}」`);
+      if (deleteTarget.kind === 'applet') {
+        await apiRequest(`/api/applets/${deleteTarget.item.id}`, { method: 'DELETE' });
+        onNotify('info', isEn ? `Deleted "${deleteTarget.item.name}"` : `已删除应用「${deleteTarget.item.name}」`);
+      } else {
+        await apiRequest(`/api/templates/${deleteTarget.item.id}`, { method: 'DELETE' });
+        onNotify(
+          'info',
+          isEn ? `Deleted template "${deleteTarget.item.name}"` : `已删除模板「${deleteTarget.item.name}」`
+        );
+      }
+      setDeleteTarget(null);
       await onRefresh();
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Failed to delete applet');
+      onNotify('error', err instanceof Error ? err.message : 'Failed to delete');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -706,14 +745,177 @@ export function AppletStudioView({
     }
   };
 
-  const handleDeleteTemplate = async (tpl: AppletTemplate) => {
-    try {
-      await apiRequest(`/api/templates/${tpl.id}`, { method: 'DELETE' });
-      onNotify('info', isEn ? `Deleted template "${tpl.name}"` : `已删除模板「${tpl.name}」`);
-      await onRefresh();
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Failed to delete template');
+  const requestDeleteTemplate = (tpl: AppletTemplate) => {
+    setDeleteTarget({ kind: 'template', item: tpl });
+  };
+
+  const renderSchemaField = ({
+    field,
+    config,
+    onUpdateField,
+    accentColor,
+  }: {
+    field: ServiceFieldSchema;
+    config: Record<string, unknown>;
+    onUpdateField: (key: string, value: unknown) => void;
+    accentColor: 'blue' | 'indigo' | 'emerald';
+  }) => {
+    const labelText = isEn ? field.labelEn : field.labelZh;
+    const helpText = isEn ? field.helpEn : field.helpZh;
+    const placeholderText = isEn ? field.placeholderEn : field.placeholderZh;
+    const activeChipCls =
+      accentColor === 'emerald'
+        ? 'border-emerald-600 bg-emerald-600 text-white'
+        : accentColor === 'indigo'
+          ? 'border-indigo-600 bg-indigo-600 text-white'
+          : 'border-blue-600 bg-blue-600 text-white';
+
+    if (field.type === 'calendar_schedule') {
+      return (
+        <div key={field.key} className="sm:col-span-2">
+          <CalendarScheduleEditor
+            locale={locale}
+            value={{
+              ...DEFAULT_CALENDAR_CONFIG,
+              ...(config[field.key] && typeof config[field.key] === 'object'
+                ? (config[field.key] as Partial<CalendarScheduleConfig>)
+                : {}),
+            }}
+            onChange={(nextCal) => onUpdateField(field.key, nextCal)}
+          />
+        </div>
+      );
     }
+
+    if (field.type === 'channels' || field.key === 'channels') {
+      const rawCh = config[field.key];
+      const selectedCh = Array.isArray(rawCh)
+        ? rawCh.map(String)
+        : typeof rawCh === 'string' && rawCh.trim()
+          ? rawCh
+              .split(/[,，]/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      return (
+        <div key={field.key} className="sm:col-span-2">
+          <span className="mb-1.5 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+            {labelText}
+            {field.required && <span className="ml-0.5 text-rose-500">*</span>}
+            <span className="ml-1 font-normal text-slate-400">
+              ({isEn ? 'Leave empty for all active channels' : '不选则按用户已启用渠道投递'})
+            </span>
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {ALL_CHANNEL_OPTIONS.map((ch) => {
+              const checked = selectedCh.includes(ch.id);
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => {
+                    const next = checked
+                      ? selectedCh.filter((c) => c !== ch.id)
+                      : [...selectedCh, ch.id];
+                    onUpdateField(field.key, next);
+                  }}
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    checked
+                      ? activeChipCls
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  {isEn ? ch.en : ch.zh}
+                </button>
+              );
+            })}
+          </div>
+          {helpText && <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">{helpText}</p>}
+        </div>
+      );
+    }
+
+    if (field.type === 'select' && field.options && field.options.length > 0) {
+      return (
+        <div key={field.key}>
+          <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+            {labelText}
+            {field.required && <span className="ml-0.5 text-rose-500">*</span>}
+          </label>
+          <select
+            value={String(config[field.key] ?? field.defaultValue ?? field.options[0].value)}
+            onChange={(e) => onUpdateField(field.key, e.target.value)}
+            className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          >
+            {field.options.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {isEn ? opt.labelEn : opt.labelZh}
+              </option>
+            ))}
+          </select>
+          {helpText && <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">{helpText}</p>}
+        </div>
+      );
+    }
+
+    if (field.type === 'boolean') {
+      const checked = Boolean(config[field.key] ?? field.defaultValue ?? false);
+      return (
+        <div key={field.key} className="sm:col-span-2">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={checked}
+              onChange={(e) => onUpdateField(field.key, e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+            />
+            <span>
+              {labelText}
+              {field.required && <span className="ml-0.5 text-rose-500">*</span>}
+            </span>
+          </label>
+          {helpText && <p className="mt-1 pl-5 text-[10px] text-slate-500 dark:text-slate-400">{helpText}</p>}
+        </div>
+      );
+    }
+
+    if (field.type === 'textarea') {
+      return (
+        <div key={field.key} className="sm:col-span-2">
+          <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+            {labelText}
+            {field.required && <span className="ml-0.5 text-rose-500">*</span>}
+          </label>
+          <textarea
+            rows={2}
+            value={String(config[field.key] ?? '')}
+            onChange={(e) => onUpdateField(field.key, e.target.value)}
+            placeholder={placeholderText}
+            className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          />
+          {helpText && <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">{helpText}</p>}
+        </div>
+      );
+    }
+
+    return (
+      <div key={field.key}>
+        <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+          {labelText}
+          {field.required && <span className="ml-0.5 text-rose-500">*</span>}
+        </label>
+        <input
+          type={field.type === 'number' ? 'number' : 'text'}
+          value={String(config[field.key] ?? '')}
+          onChange={(e) =>
+            onUpdateField(field.key, field.type === 'number' ? Number(e.target.value) : e.target.value)
+          }
+          placeholder={placeholderText}
+          className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+        />
+        {helpText && <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">{helpText}</p>}
+      </div>
+    );
   };
 
   const availableIngredients = useMemo(() => {
@@ -996,15 +1198,15 @@ export function AppletStudioView({
               </h2>
               <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                 {isEn
-                  ? 'Pick any trigger service as Step 1 (e.g. Push Key, Calendar, Webhook), then pick an action service as Step 2 (e.g. Channel Hub).'
-                  : '像 IFTTT 一样自由连接服务：第一步选触发服务（如 Push Key、日历、Webhook），第二步选执行服务（如 渠道中心），即可自动流转。'}
+                  ? 'Pick any trigger service as Step 1 (e.g. Calendar, Push Key, Webhook), then pick an action service as Step 2 (e.g. Channel Hub).'
+                  : '第一步选触发服务（如 日历、Push Key、Webhook），第二步选执行服务（如 渠道中心），即可自动流转。'}
               </p>
 
               {/* Visual example flow */}
               <div className="mx-auto mt-5 inline-flex flex-wrap items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-950/60">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
-                  {renderServiceIcon('key', 'h-3.5 w-3.5 text-blue-600 dark:text-blue-400')}
-                  {isEn ? 'Step 1 · Push Key' : '第一步 · Push Key'}
+                  {renderServiceIcon('calendar', 'h-3.5 w-3.5 text-amber-600 dark:text-amber-400')}
+                  {isEn ? 'Step 1 · Calendar' : '第一步 · 日历'}
                 </span>
                 <ArrowRight className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
@@ -1046,9 +1248,15 @@ export function AppletStudioView({
                 applet.quota.monthlyRunLimit > 0
                   ? Math.min(100, Math.round((applet.quota.usedThisMonth / applet.quota.monthlyRunLimit) * 100))
                   : 0;
-              const isCalendar = applet.trigger.capabilityId === 'calendar_schedule';
-              const schedCfg = applet.trigger.config?.schedule as CalendarScheduleConfig | undefined;
+              const isCalendar = isCalendarScheduleCapability(null, applet.trigger.capabilityId);
+              const schedCfg =
+                applet.trigger.config?.schedule && typeof applet.trigger.config.schedule === 'object'
+                  ? (applet.trigger.config.schedule as CalendarScheduleConfig)
+                  : undefined;
               const scheduleSummary = isCalendar && schedCfg ? describeScheduleHuman(schedCfg, isEn) : null;
+              const nextTriggerText =
+                applet.nextScheduledAt ||
+                (isCalendar && schedCfg ? computeNextCalendarOccurrences(schedCfg, 1)[0]?.isoTime : undefined);
 
               return (
                 <article
@@ -1093,11 +1301,11 @@ export function AppletStudioView({
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-amber-700 dark:text-amber-400">
                           <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                           <span>{scheduleSummary}</span>
-                          {applet.nextScheduledAt && (
+                          {nextTriggerText && (
                             <>
                               <span aria-hidden="true">·</span>
                               <span className="font-mono tabular-nums">
-                                {isEn ? 'Next' : '下次触发'}: {applet.nextScheduledAt.replace('T', ' ')}
+                                {isEn ? 'Next' : '下次触发'}: {nextTriggerText.replace('T', ' ')}
                               </span>
                             </>
                           )}
@@ -1159,7 +1367,7 @@ export function AppletStudioView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleDeleteApplet(applet)}
+                        onClick={() => setDeleteTarget({ kind: 'applet', item: applet })}
                         aria-label={`Delete ${applet.name}`}
                         title={isEn ? 'Delete applet' : '删除应用'}
                         className="rounded-md border border-slate-200 p-1.5 text-slate-500 hover:border-rose-300 hover:text-rose-600 dark:border-slate-700 dark:text-slate-400"
@@ -1388,7 +1596,7 @@ export function AppletStudioView({
                           )}
                           <button
                             type="button"
-                            onClick={() => handleDeleteTemplate(tpl)}
+                            onClick={() => requestDeleteTemplate(tpl)}
                             aria-label={`Delete template ${tpl.name}`}
                             className="rounded-md border border-slate-200 p-1.5 text-slate-500 hover:border-rose-300 hover:text-rose-600 dark:border-slate-700 dark:text-slate-400"
                           >
@@ -1477,7 +1685,7 @@ export function AppletStudioView({
                     : '创建应用'
             }
             data-testid="ifttt-composer-modal"
-            className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+            className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
           >
             {/* Modal Header */}
             <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
@@ -1639,12 +1847,14 @@ export function AppletStudioView({
                         )
                       )}
 
-                      {triggerStep.capabilityId === 'calendar_schedule' ? (
+                      {isCalendarScheduleCapability(selectedTriggerCap, triggerStep.capabilityId) ? (
                         <CalendarScheduleEditor
                           locale={locale}
                           value={{
                             ...DEFAULT_CALENDAR_CONFIG,
-                            ...((triggerStep.config.schedule as Partial<CalendarScheduleConfig>) || {}),
+                            ...(triggerStep.config.schedule && typeof triggerStep.config.schedule === 'object'
+                              ? (triggerStep.config.schedule as Partial<CalendarScheduleConfig>)
+                              : {}),
                           }}
                           onChange={(nextCal) =>
                             setTriggerStep((prev) => ({
@@ -1657,25 +1867,18 @@ export function AppletStudioView({
                         selectedTriggerCap &&
                         selectedTriggerCap.configSchema.length > 0 && (
                           <div className="grid gap-3 sm:grid-cols-2">
-                            {selectedTriggerCap.configSchema.map((field) => (
-                              <div key={field.key}>
-                                <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                                  {isEn ? field.labelEn : field.labelZh}
-                                </label>
-                                <input
-                                  type="text"
-                                  value={String(triggerStep.config[field.key] ?? '')}
-                                  onChange={(e) =>
-                                    setTriggerStep((prev) => ({
-                                      ...prev,
-                                      config: { ...prev.config, [field.key]: e.target.value },
-                                    }))
-                                  }
-                                  placeholder={isEn ? field.placeholderEn : field.placeholderZh}
-                                  className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                                />
-                              </div>
-                            ))}
+                            {selectedTriggerCap.configSchema.map((field) =>
+                              renderSchemaField({
+                                field,
+                                config: triggerStep.config,
+                                onUpdateField: (key, val) =>
+                                  setTriggerStep((prev) => ({
+                                    ...prev,
+                                    config: { ...prev.config, [key]: val },
+                                  })),
+                                accentColor: 'blue',
+                              })
+                            )}
                           </div>
                         )
                       )}
@@ -1777,54 +1980,19 @@ export function AppletStudioView({
 
                         {mCap && mCap.configSchema.length > 0 && (
                           <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                            {mCap.configSchema.map((field) => (
-                              <div key={field.key}>
-                                <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                                  {isEn ? field.labelEn : field.labelZh}
-                                </label>
-                                {field.type === 'select' && field.options ? (
-                                  <select
-                                    value={String(ms.config[field.key] ?? field.defaultValue ?? '')}
-                                    onChange={(e) =>
-                                      setMiddleSteps((prev) =>
-                                        prev.map((x) =>
-                                          x.id === ms.id ? { ...x, config: { ...x.config, [field.key]: e.target.value } } : x
-                                        )
-                                      )
-                                    }
-                                    className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                                  >
-                                    {field.options.map((opt) => (
-                                      <option key={opt.value} value={opt.value}>
-                                        {isEn ? opt.labelEn : opt.labelZh}
-                                      </option>
-                                    ))}
-                                  </select>
-                                ) : (
-                                  <input
-                                    type={field.type === 'number' ? 'number' : 'text'}
-                                    value={String(ms.config[field.key] ?? '')}
-                                    onChange={(e) =>
-                                      setMiddleSteps((prev) =>
-                                        prev.map((x) =>
-                                          x.id === ms.id
-                                            ? {
-                                                ...x,
-                                                config: {
-                                                  ...x.config,
-                                                  [field.key]: field.type === 'number' ? Number(e.target.value) : e.target.value,
-                                                },
-                                              }
-                                            : x
-                                        )
-                                      )
-                                    }
-                                    placeholder={isEn ? field.placeholderEn : field.placeholderZh}
-                                    className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                                  />
-                                )}
-                              </div>
-                            ))}
+                            {mCap.configSchema.map((field) =>
+                              renderSchemaField({
+                                field,
+                                config: ms.config,
+                                onUpdateField: (key, val) =>
+                                  setMiddleSteps((prev) =>
+                                    prev.map((x) =>
+                                      x.id === ms.id ? { ...x, config: { ...x.config, [key]: val } } : x
+                                    )
+                                  ),
+                                accentColor: 'indigo',
+                              })
+                            )}
                           </div>
                         )}
                       </div>
@@ -2004,130 +2172,19 @@ export function AppletStudioView({
                             {/* Action Config Fields */}
                             {aCap && aCap.configSchema.length > 0 && (
                               <div className="grid gap-3 sm:grid-cols-2">
-                                {aCap.configSchema.map((field) => {
-                                  if (field.type === 'channels' || field.key === 'channels') {
-                                    const selectedCh = Array.isArray(act.config.channels)
-                                      ? (act.config.channels as string[])
-                                      : [];
-                                    return (
-                                      <div key={field.key} className="sm:col-span-2">
-                                        <span className="mb-1.5 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                                          {isEn ? field.labelEn : field.labelZh}
-                                          <span className="ml-1 font-normal text-slate-400">
-                                            ({isEn ? 'Leave empty for all active channels' : '不选则按用户已启用渠道投递'})
-                                          </span>
-                                        </span>
-                                        <div className="flex flex-wrap gap-1.5">
-                                          {ALL_CHANNEL_OPTIONS.map((ch) => {
-                                            const checked = selectedCh.includes(ch.id);
-                                            return (
-                                              <button
-                                                key={ch.id}
-                                                type="button"
-                                                onClick={() => {
-                                                  const next = checked
-                                                    ? selectedCh.filter((c) => c !== ch.id)
-                                                    : [...selectedCh, ch.id];
-                                                  setActionSteps((prev) =>
-                                                    prev.map((x) =>
-                                                      x.id === act.id
-                                                        ? { ...x, config: { ...x.config, channels: next } }
-                                                        : x
-                                                    )
-                                                  );
-                                                }}
-                                                className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                                                  checked
-                                                    ? 'border-emerald-600 bg-emerald-600 text-white'
-                                                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
-                                                }`}
-                                              >
-                                                {isEn ? ch.en : ch.zh}
-                                              </button>
-                                            );
-                                          })}
-                                        </div>
-                                      </div>
-                                    );
-                                  }
-
-                                  if (field.type === 'select' && field.options) {
-                                    return (
-                                      <div key={field.key}>
-                                        <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                                          {isEn ? field.labelEn : field.labelZh}
-                                        </label>
-                                        <select
-                                          value={String(act.config[field.key] ?? field.defaultValue ?? '')}
-                                          onChange={(e) =>
-                                            setActionSteps((prev) =>
-                                              prev.map((x) =>
-                                                x.id === act.id
-                                                  ? { ...x, config: { ...x.config, [field.key]: e.target.value } }
-                                                  : x
-                                              )
-                                            )
-                                          }
-                                          className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                                        >
-                                          {field.options.map((opt) => (
-                                            <option key={opt.value} value={opt.value}>
-                                              {isEn ? opt.labelEn : opt.labelZh}
-                                            </option>
-                                          ))}
-                                        </select>
-                                      </div>
-                                    );
-                                  }
-
-                                  if (field.type === 'textarea') {
-                                    return (
-                                      <div key={field.key} className="sm:col-span-2">
-                                        <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                                          {isEn ? field.labelEn : field.labelZh}
-                                        </label>
-                                        <textarea
-                                          rows={2}
-                                          value={String(act.config[field.key] ?? '')}
-                                          onChange={(e) =>
-                                            setActionSteps((prev) =>
-                                              prev.map((x) =>
-                                                x.id === act.id
-                                                  ? { ...x, config: { ...x.config, [field.key]: e.target.value } }
-                                                  : x
-                                              )
-                                            )
-                                          }
-                                          placeholder={isEn ? field.placeholderEn : field.placeholderZh}
-                                          className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                                        />
-                                      </div>
-                                    );
-                                  }
-
-                                  return (
-                                    <div key={field.key}>
-                                      <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                                        {isEn ? field.labelEn : field.labelZh}
-                                      </label>
-                                      <input
-                                        type="text"
-                                        value={String(act.config[field.key] ?? '')}
-                                        onChange={(e) =>
-                                          setActionSteps((prev) =>
-                                            prev.map((x) =>
-                                              x.id === act.id
-                                                ? { ...x, config: { ...x.config, [field.key]: e.target.value } }
-                                                : x
-                                            )
-                                          )
-                                        }
-                                        placeholder={isEn ? field.placeholderEn : field.placeholderZh}
-                                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                                      />
-                                    </div>
-                                  );
-                                })}
+                                {aCap.configSchema.map((field) =>
+                                  renderSchemaField({
+                                    field,
+                                    config: act.config,
+                                    onUpdateField: (key, val) =>
+                                      setActionSteps((prev) =>
+                                        prev.map((x) =>
+                                          x.id === act.id ? { ...x, config: { ...x.config, [key]: val } } : x
+                                        )
+                                      ),
+                                    accentColor: 'emerald',
+                                  })
+                                )}
                               </div>
                             )}
                           </div>
@@ -2482,6 +2539,65 @@ export function AppletStudioView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={isEn ? 'Confirm Delete' : '确认删除'}
+          data-testid="confirm-delete-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-[1px]"
+        >
+          <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+                  {deleteTarget.kind === 'applet'
+                    ? isEn
+                      ? 'Delete Applet?'
+                      : '确认删除应用？'
+                    : isEn
+                      ? 'Delete Template?'
+                      : '确认删除模板？'}
+                </h3>
+                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  {isEn
+                    ? `Are you sure you want to delete "${deleteTarget.item.name}"? This action cannot be undone.`
+                    : `确定要删除「${deleteTarget.item.name}」吗？删除后无法恢复。`}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setDeleteTarget(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                {isEn ? 'Cancel' : '取消'}
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                data-testid="confirm-delete-btn"
+                onClick={handleConfirmDelete}
+                className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {deleting ? (isEn ? 'Deleting...' : '删除中...') : isEn ? 'Delete' : '确认删除'}
+              </button>
+            </div>
           </div>
         </div>
       )}

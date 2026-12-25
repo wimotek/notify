@@ -39,22 +39,24 @@ type Server struct {
 	cache         *cache.HybridCache
 	state         WorkspaceState
 	sessions      map[string]sessionEntry
-	oauthStates   map[string]pendingOAuthState
-	pendingBinds  map[string]pendingOAuthBind
-	loginAttempts map[string]loginAttemptBucket
+	oauthStates        map[string]pendingOAuthState
+	pendingBinds       map[string]pendingOAuthBind
+	loginAttempts      map[string]loginAttemptBucket
+	calendarLastMinute map[string]string
 }
 
 func NewServer(dataDir string, certInfo tlsutil.CertInfo, initialCfg BootstrapConfig, database *db.Database, cacheStore *cache.HybridCache) *Server {
 	s := &Server{
-		dataDir:       dataDir,
-		certInfo:      certInfo,
-		cfg:           initialCfg,
-		database:      database,
-		cache:         cacheStore,
-		sessions:      make(map[string]sessionEntry),
-		oauthStates:   make(map[string]pendingOAuthState),
-		pendingBinds:  make(map[string]pendingOAuthBind),
-		loginAttempts: make(map[string]loginAttemptBucket),
+		dataDir:            dataDir,
+		certInfo:           certInfo,
+		cfg:                initialCfg,
+		database:           database,
+		cache:              cacheStore,
+		sessions:           make(map[string]sessionEntry),
+		oauthStates:        make(map[string]pendingOAuthState),
+		pendingBinds:       make(map[string]pendingOAuthBind),
+		loginAttempts:      make(map[string]loginAttemptBucket),
+		calendarLastMinute: make(map[string]string),
 	}
 	s.loadStateLocked()
 	s.ensureVAPIDLocked()

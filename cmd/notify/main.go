@@ -256,6 +256,22 @@ func main() {
 		}
 	}()
 
+	// Background Calendar / Lunar Applet scheduler worker (20s poll with per-minute dedupe)
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				if fired := apiSrv.RunDueCalendarApplets(ctx, now); fired > 0 {
+					log.Printf("[notify] Calendar scheduler fired %d applet(s)", fired)
+				}
+			}
+		}
+	}()
+
 	mux := http.NewServeMux()
 	apiSrv.RegisterRoutes(mux)
 

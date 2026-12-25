@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -1019,36 +1020,116 @@ func runLocalAIProcessorGo(capID string, cfg map[string]any, title, content, pri
 	}
 }
 
-func sendSignedHTTPAction(ctx context.Context, targetURL, secret string, payload map[string]any) (int, string, error) {
+var automationHTTPClient = &http.Client{
+	Timeout: 6 * time.Second,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+func extractFlatResponseData(rawBody []byte, statusCode int) (string, map[string]string) {
+	out := map[string]string{"statusCode": strconv.Itoa(statusCode)}
+	text := strings.TrimSpace(string(rawBody))
+	summary := text
+	if len(summary) > 220 {
+		summary = summary[:220]
+	}
+	if summary == "" {
+		summary = fmt.Sprintf("HTTP %d", statusCode)
+	}
+	if text != "" {
+		var parsed map[string]any
+		if err := json.Unmarshal(rawBody, &parsed); err == nil && parsed != nil {
+			source := parsed
+			if nested, ok := parsed["data"].(map[string]any); ok && nested != nil {
+				source = nested
+			}
+			count := 0
+			for k, v := range source {
+				if count >= 24 {
+					break
+				}
+				switch tv := v.(type) {
+				case string:
+					out[k] = tv
+					count++
+				case float64:
+					out[k] = strconv.FormatFloat(tv, 'f', -1, 64)
+					count++
+				case bool:
+					out[k] = strconv.FormatBool(tv)
+					count++
+				}
+			}
+			if s, ok := source["summary"].(string); ok && strings.TrimSpace(s) != "" {
+				summary = strings.TrimSpace(s)
+			} else if m, ok := parsed["message"].(string); ok && strings.TrimSpace(m) != "" {
+				summary = strings.TrimSpace(m)
+			}
+		}
+	}
+	if len(summary) > 220 {
+		summary = summary[:220]
+	}
+	out["summary"] = summary
+	return summary, out
+}
+
+func sendSignedHTTPJSON(ctx context.Context, targetURL, secret string, payload map[string]any) (int, string, map[string]string, error) {
 	if !isPublicHTTPURL(targetURL) {
-		return 0, "", fmt.Errorf("target URL blocked by SSRF guard (public http/https required)")
+		return 0, "", nil, fmt.Errorf("target URL blocked by SSRF guard (public http/https required)")
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Notify-Service-Protocol", "1.0")
 	if strings.TrimSpace(secret) != "" {
-		mac := hmac.New(sha256.New, []byte(secret))
+		mac := hmac.New(sha256.New, []byte(strings.TrimSpace(secret)))
 		mac.Write(body)
 		req.Header.Set("X-Notify-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := automationHTTPClient.Do(req)
 	if err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
 	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	summary, data := extractFlatResponseData(raw, resp.StatusCode)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return resp.StatusCode, fmt.Sprintf("HTTP %d OK", resp.StatusCode), nil
+		return resp.StatusCode, summary, data, nil
 	}
-	return resp.StatusCode, fmt.Sprintf("HTTP %d", resp.StatusCode), fmt.Errorf("remote returned status %d", resp.StatusCode)
+	return resp.StatusCode, summary, data, fmt.Errorf("remote returned HTTP %d: %s", resp.StatusCode, summary)
+}
+
+func sendPublicGETQuery(ctx context.Context, targetURL string) (int, string, map[string]string, error) {
+	if !isPublicHTTPURL(targetURL) {
+		return 0, "", nil, fmt.Errorf("target URL blocked by SSRF guard (public http/https required)")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	resp, err := automationHTTPClient.Do(req)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	summary, data := extractFlatResponseData(raw, resp.StatusCode)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp.StatusCode, summary, data, nil
+	}
+	return resp.StatusCode, summary, data, fmt.Errorf("remote returned HTTP %d: %s", resp.StatusCode, summary)
 }
 
 // --- HTTP Handlers ---
@@ -1680,18 +1761,28 @@ func (s *Server) createAppletLocked(
 		trig.Config = map[string]any{}
 	}
 
+	nextSched := ""
+	if isCalendarTriggerBinding(trig) {
+		if sched, ok := parseCalendarScheduleFromConfig(trig.Config); ok {
+			if occs := computeNextCalendarOccurrences(sched, 1, now); len(occs) > 0 {
+				nextSched = occs[0].ISOTime
+			}
+		}
+	}
+
 	app := AppletDefinition{
-		ID:          "app_" + randomHex(4),
-		UserID:      user.ID,
-		Name:        strings.TrimSpace(name),
-		Description: strings.TrimSpace(desc),
-		Enabled:     enabled,
-		Trigger:     trig,
-		Steps:       cleanSteps,
-		Quota:       q,
-		TotalRuns:   0,
-		CreatedAt:   nowISO,
-		UpdatedAt:   nowISO,
+		ID:              "app_" + randomHex(4),
+		UserID:          user.ID,
+		Name:            strings.TrimSpace(name),
+		Description:     strings.TrimSpace(desc),
+		Enabled:         enabled,
+		Trigger:         trig,
+		Steps:           cleanSteps,
+		Quota:           q,
+		NextScheduledAt: nextSched,
+		TotalRuns:       0,
+		CreatedAt:       nowISO,
+		UpdatedAt:       nowISO,
 	}
 
 	// Increment install counts on referenced services
@@ -1913,6 +2004,17 @@ func (s *Server) handleAppletItem(w http.ResponseWriter, r *http.Request) {
 				app.Quota.OnLimitReached = body.Quota.OnLimitReached
 			}
 		}
+		if isCalendarTriggerBinding(app.Trigger) {
+			if sched, ok := parseCalendarScheduleFromConfig(app.Trigger.Config); ok {
+				if occs := computeNextCalendarOccurrences(sched, 1, time.Now().UTC()); len(occs) > 0 {
+					app.NextScheduledAt = occs[0].ISOTime
+				} else {
+					app.NextScheduledAt = ""
+				}
+			}
+		} else {
+			app.NextScheduledAt = ""
+		}
 		app.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		_ = s.saveStateLocked()
 		writeJSON(w, http.StatusOK, map[string]any{"applet": *app})
@@ -1929,11 +2031,31 @@ func (s *Server) handleAppletItem(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAppletTestRun(w http.ResponseWriter, r *http.Request, user StoredUser, appletID string) {
 	var body struct {
-		Title    string `json:"title"`
-		Content  string `json:"content"`
-		Priority string `json:"priority"`
+		Title          string `json:"title"`
+		Content        string `json:"content"`
+		Priority       string `json:"priority"`
+		TriggerPayload *struct {
+			Title    string `json:"title"`
+			Content  string `json:"content"`
+			Priority string `json:"priority"`
+		} `json:"triggerPayload"`
 	}
 	_ = decodeJSON(r, &body)
+
+	title := strings.TrimSpace(body.Title)
+	content := strings.TrimSpace(body.Content)
+	priority := strings.TrimSpace(body.Priority)
+	if body.TriggerPayload != nil {
+		if title == "" {
+			title = strings.TrimSpace(body.TriggerPayload.Title)
+		}
+		if content == "" {
+			content = strings.TrimSpace(body.TriggerPayload.Content)
+		}
+		if priority == "" {
+			priority = strings.TrimSpace(body.TriggerPayload.Priority)
+		}
+	}
 
 	s.mu.Lock()
 	s.ensureAutomationStateLocked()
@@ -1962,9 +2084,30 @@ func (s *Server) handleAppletTestRun(w http.ResponseWriter, r *http.Request, use
 		return
 	}
 
-	startTime := time.Now().UTC()
-	now := startTime
-	q := normalizeAppletQuota(appCopy.Quota, now)
+	rec, okRun := s.executeApplet(r.Context(), user, appCopy, svcMap, "manual_test", title, content, priority, time.Now().UTC())
+	writeJSON(w, http.StatusOK, map[string]any{"run": rec, "ok": okRun})
+}
+
+func resolveCapabilityEndpointPath(svcDef StoredService, kind, capID string) string {
+	for _, c := range svcDef.Capabilities {
+		if c.ID == capID && strings.TrimSpace(c.EndpointPath) != "" {
+			return strings.TrimSpace(c.EndpointPath)
+		}
+	}
+	return buildStandardCapabilityEndpoint(kind, capID)
+}
+
+func (s *Server) executeApplet(
+	ctx context.Context,
+	user StoredUser,
+	appCopy AppletDefinition,
+	svcMap map[string]StoredService,
+	triggerSource string,
+	rawTitle, rawContent, rawPriority string,
+	now time.Time,
+) (AppletRunRecord, bool) {
+	startTime := now.UTC()
+	q := normalizeAppletQuota(appCopy.Quota, startTime)
 
 	hasAIStep := false
 	for _, st := range appCopy.Steps {
@@ -1995,7 +2138,7 @@ func (s *Server) handleAppletTestRun(w http.ResponseWriter, r *http.Request, use
 			AppletID:        appCopy.ID,
 			AppletName:      appCopy.Name,
 			UserID:          user.ID,
-			TriggerSource:   "manual_test",
+			TriggerSource:   triggerSource,
 			Status:          "quota_blocked",
 			Summary:         blockedReason,
 			DeliveryLogIDs:  []string{},
@@ -2004,20 +2147,47 @@ func (s *Server) handleAppletTestRun(w http.ResponseWriter, r *http.Request, use
 			CompletedAt:     time.Now().UTC().Format(time.RFC3339),
 			TotalDurationMs: time.Since(startTime).Milliseconds(),
 		}
-		s.recordAppletRun(appCopy.ID, rec, false, false)
-		writeJSON(w, http.StatusOK, map[string]any{"run": rec, "ok": false})
-		return
+		s.recordAppletRun(appCopy.ID, rec, false, false, "")
+		return rec, false
 	}
 
-	title := strings.TrimSpace(body.Title)
+	tzName := "Asia/Shanghai"
+	nextSched := appCopy.NextScheduledAt
+	title := strings.TrimSpace(rawTitle)
+	content := strings.TrimSpace(rawContent)
+	if isCalendarTriggerBinding(appCopy.Trigger) {
+		if sched, ok := parseCalendarScheduleFromConfig(appCopy.Trigger.Config); ok {
+			tzName = sched.Timezone
+			if title == "" {
+				title = strings.TrimSpace(sched.ReminderTitle)
+			}
+			if content == "" {
+				content = strings.TrimSpace(sched.ReminderContent)
+			}
+			if occs := computeNextCalendarOccurrences(sched, 1, startTime.Add(time.Minute)); len(occs) > 0 {
+				nextSched = occs[0].ISOTime
+			} else {
+				nextSched = ""
+			}
+		}
+	}
+
+	calCtx := getTodayCalendarContextGo(startTime, tzName)
 	if title == "" {
-		title = fmt.Sprintf("[%s] 测试触发通知", appCopy.Name)
+		if triggerSource == "schedule" {
+			title = fmt.Sprintf("%s 定时提醒", appCopy.Name)
+		} else {
+			title = fmt.Sprintf("[%s] 测试触发通知", appCopy.Name)
+		}
 	}
-	content := strings.TrimSpace(body.Content)
 	if content == "" {
-		content = fmt.Sprintf("来自应用「%s」的手动试运行事件（时间：%s）。", appCopy.Name, startTime.Format("2006-01-02 15:04:05 UTC"))
+		if triggerSource == "schedule" {
+			content = fmt.Sprintf("公历 %s（农历 %s）日程已触发。", calCtx["solarDate"], calCtx["lunarDate"])
+		} else {
+			content = fmt.Sprintf("来自应用「%s」的手动试运行事件（时间：%s）。", appCopy.Name, startTime.Format("2006-01-02 15:04:05 UTC"))
+		}
 	}
-	priority := strings.TrimSpace(body.Priority)
+	priority := strings.TrimSpace(rawPriority)
 	if priority == "" {
 		priority = "normal"
 	}
@@ -2031,8 +2201,11 @@ func (s *Server) handleAppletTestRun(w http.ResponseWriter, r *http.Request, use
 			"title":         title,
 			"content":       content,
 			"priority":      priority,
-			"gregorianDate": startTime.Format("2006-01-02"),
-			"lunarDate":     startTime.Format("2006-01-02"),
+			"solarDate":     calCtx["solarDate"],
+			"gregorianDate": calCtx["gregorianDate"],
+			"lunarDate":     calCtx["lunarDate"],
+			"lunarShort":    calCtx["lunarShort"],
+			"festival":      calCtx["festival"],
 		},
 		"query": {},
 		"ai":    {},
@@ -2052,16 +2225,82 @@ stepLoop:
 		stStart := time.Now()
 		switch st.Kind {
 		case "query":
-			ingCtx["query"]["gregorianDate"] = startTime.Format("2006-01-02")
-			ingCtx["query"]["lunarFull"] = startTime.Format("2006-01-02")
-			ingCtx["query"]["summary"] = "上下文查询完成"
-			traces = append(traces, AppletStepTrace{
-				StepID: st.ID, Kind: st.Kind, ServiceID: st.ServiceID, CapabilityID: st.CapabilityID,
-				Status: "success", DurationMs: time.Since(stStart).Milliseconds(), Detail: "已注入查询上下文变量",
-			})
+			if st.ServiceID == "svc_calendar_lunar" && (st.CapabilityID == "query_today_lunar" || st.CapabilityID == "get_date_context") {
+				stepTZ := getConfigString(st.Config, "timezone", tzName)
+				qCal := getTodayCalendarContextGo(startTime, stepTZ)
+				for k, v := range qCal {
+					ingCtx["query"][k] = v
+				}
+				traces = append(traces, AppletStepTrace{
+					StepID: st.ID, Kind: st.Kind, ServiceID: st.ServiceID, CapabilityID: st.CapabilityID,
+					Status: "success", DurationMs: time.Since(stStart).Milliseconds(),
+					Detail: fmt.Sprintf("公历 %s / 农历 %s", qCal["solarDate"], qCal["lunarDate"]),
+				})
+			} else if st.ServiceID == "svc_http_connector" && st.CapabilityID == "http_json_query" {
+				rawURL := strings.TrimSpace(getConfigString(st.Config, "url", ""))
+				fallback := getConfigString(st.Config, "fallbackSummary", "200 OK")
+				if rawURL == "" {
+					ingCtx["query"]["statusCode"] = "0"
+					ingCtx["query"]["summary"] = fallback
+					traces = append(traces, AppletStepTrace{
+						StepID: st.ID, Kind: st.Kind, ServiceID: st.ServiceID, CapabilityID: st.CapabilityID,
+						Status: "success", DurationMs: time.Since(stStart).Milliseconds(), Detail: "未配置目标 URL，使用兜底摘要",
+					})
+				} else {
+					code, qSummary, qData, err := sendPublicGETQuery(ctx, rawURL)
+					if err != nil {
+						ingCtx["query"]["statusCode"] = strconv.Itoa(code)
+						ingCtx["query"]["summary"] = fallback
+						traces = append(traces, AppletStepTrace{
+							StepID: st.ID, Kind: st.Kind, ServiceID: st.ServiceID, CapabilityID: st.CapabilityID,
+							Status: "failed", DurationMs: time.Since(stStart).Milliseconds(), Detail: err.Error(),
+						})
+					} else {
+						for k, v := range qData {
+							ingCtx["query"][k] = v
+						}
+						traces = append(traces, AppletStepTrace{
+							StepID: st.ID, Kind: st.Kind, ServiceID: st.ServiceID, CapabilityID: st.CapabilityID,
+							Status: "success", DurationMs: time.Since(stStart).Milliseconds(), Detail: fmt.Sprintf("HTTP %d: %s", code, qSummary),
+						})
+					}
+				}
+			} else if svcDef, okSvc := svcMap[st.ServiceID]; okSvc && !svcDef.IsOfficial && strings.TrimSpace(svcDef.BaseURL) != "" {
+				ep := resolveCapabilityEndpointPath(svcDef, st.Kind, st.CapabilityID)
+				if !strings.HasPrefix(ep, "/") {
+					ep = "/" + ep
+				}
+				fullURL := strings.TrimRight(svcDef.BaseURL, "/") + ep
+				code, qSummary, qData, err := sendSignedHTTPJSON(ctx, fullURL, svcDef.AuthSecret, map[string]any{
+					"appletId": appCopy.ID, "capabilityId": st.CapabilityID, "config": st.Config, "ingredients": ingCtx,
+				})
+				for k, v := range qData {
+					ingCtx["query"][k] = v
+				}
+				if err != nil {
+					traces = append(traces, AppletStepTrace{
+						StepID: st.ID, Kind: st.Kind, ServiceID: st.ServiceID, CapabilityID: st.CapabilityID,
+						Status: "failed", DurationMs: time.Since(stStart).Milliseconds(), Detail: err.Error(),
+					})
+				} else {
+					traces = append(traces, AppletStepTrace{
+						StepID: st.ID, Kind: st.Kind, ServiceID: st.ServiceID, CapabilityID: st.CapabilityID,
+						Status: "success", DurationMs: time.Since(stStart).Milliseconds(), Detail: fmt.Sprintf("外部 Query HTTP %d: %s", code, qSummary),
+					})
+				}
+			} else {
+				for k, v := range calCtx {
+					ingCtx["query"][k] = v
+				}
+				ingCtx["query"]["summary"] = "上下文查询完成（自定义服务未配置 baseUrl）"
+				traces = append(traces, AppletStepTrace{
+					StepID: st.ID, Kind: st.Kind, ServiceID: st.ServiceID, CapabilityID: st.CapabilityID,
+					Status: "success", DurationMs: time.Since(stStart).Milliseconds(), Detail: ingCtx["query"]["summary"],
+				})
+			}
 
 		case "filter":
-			passed, reason := evaluateFilterGo(st.Config, title, content, priority, time.Now())
+			passed, reason := evaluateFilterGo(st.Config, title, content, priority, nowInTimezone(startTime, tzName))
 			if !passed {
 				traces = append(traces, AppletStepTrace{
 					StepID: st.ID, Kind: st.Kind, ServiceID: st.ServiceID, CapabilityID: st.CapabilityID,
@@ -2113,7 +2352,7 @@ stepLoop:
 
 			if st.ServiceID == "svc_http_action" {
 				targetURL := getConfigString(st.Config, "url", "")
-				code, detail, err := sendSignedHTTPAction(r.Context(), targetURL, "", map[string]any{
+				code, detail, _, err := sendSignedHTTPJSON(ctx, targetURL, "", map[string]any{
 					"appletId": appCopy.ID, "title": renderedTitle, "content": renderedContent, "priority": effPriority,
 				})
 				if err != nil {
@@ -2134,10 +2373,13 @@ stepLoop:
 
 			// External custom service with baseUrl
 			if svcDef, okSvc := svcMap[st.ServiceID]; okSvc && !svcDef.IsOfficial && strings.TrimSpace(svcDef.BaseURL) != "" {
-				ep := buildStandardCapabilityEndpoint(st.Kind, st.CapabilityID)
+				ep := resolveCapabilityEndpointPath(svcDef, st.Kind, st.CapabilityID)
+				if !strings.HasPrefix(ep, "/") {
+					ep = "/" + ep
+				}
 				fullURL := strings.TrimRight(svcDef.BaseURL, "/") + ep
-				code, detail, err := sendSignedHTTPAction(r.Context(), fullURL, svcDef.AuthSecret, map[string]any{
-					"appletId": appCopy.ID, "capabilityId": st.CapabilityID, "config": st.Config, "ingredients": ingCtx,
+				code, detail, _, err := sendSignedHTTPJSON(ctx, fullURL, svcDef.AuthSecret, map[string]any{
+					"appletId": appCopy.ID, "capabilityId": st.CapabilityID, "title": renderedTitle, "content": renderedContent, "priority": effPriority, "config": st.Config, "ingredients": ingCtx,
 				})
 				if err != nil {
 					finalStatus = "failed"
@@ -2159,19 +2401,40 @@ stepLoop:
 			var targets []string
 			recipient := getConfigString(st.Config, "recipient", "")
 			switch st.ServiceID {
-			case "svc_action_email":
+			case "svc_action_email", "svc_channel_smtp":
 				targets = []string{"smtp"}
-			case "svc_action_webpush":
+			case "svc_action_webpush", "svc_channel_webpush":
 				targets = []string{"webpush"}
-			case "svc_action_chatops":
-				targets = []string{getConfigString(st.Config, "channelType", "wecom")}
+			case "svc_action_chatops", "svc_channel_im_bots":
+				botCh := getConfigString(st.Config, "channelType", "")
+				if botCh == "" {
+					botCh = getConfigString(st.Config, "botChannel", "wecom")
+				}
+				targets = []string{botCh}
 			default:
-				if chRaw := getConfigString(st.Config, "channels", ""); chRaw != "" {
-					targets = splitKeywords(chRaw)
+				switch rawCh := st.Config["channels"].(type) {
+				case []string:
+					for _, ch := range rawCh {
+						if chs := strings.ToLower(strings.TrimSpace(ch)); chs != "" {
+							targets = append(targets, chs)
+						}
+					}
+				case []any:
+					for _, item := range rawCh {
+						if ch, ok := item.(string); ok {
+							if chs := strings.ToLower(strings.TrimSpace(ch)); chs != "" {
+								targets = append(targets, chs)
+							}
+						}
+					}
+				case string:
+					if strings.TrimSpace(rawCh) != "" {
+						targets = splitKeywords(rawCh)
+					}
 				}
 			}
 
-			okDisp, _, logs, errMsg := s.executeDispatchForActor(r.Context(), user, "console", renderedTitle, renderedContent, effPriority, recipient, targets)
+			okDisp, _, logs, errMsg := s.executeDispatchForActor(ctx, user, "console", renderedTitle, renderedContent, effPriority, recipient, targets)
 			for _, lg := range logs {
 				deliveryLogIDs = append(deliveryLogIDs, lg.ID)
 			}
@@ -2199,7 +2462,7 @@ stepLoop:
 		AppletID:        appCopy.ID,
 		AppletName:      appCopy.Name,
 		UserID:          user.ID,
-		TriggerSource:   "manual_test",
+		TriggerSource:   triggerSource,
 		Status:          finalStatus,
 		Summary:         summary,
 		DeliveryLogIDs:  deliveryLogIDs,
@@ -2208,11 +2471,70 @@ stepLoop:
 		CompletedAt:     time.Now().UTC().Format(time.RFC3339),
 		TotalDurationMs: time.Since(startTime).Milliseconds(),
 	}
-	s.recordAppletRun(appCopy.ID, rec, true, aiUsed)
-	writeJSON(w, http.StatusOK, map[string]any{"run": rec, "ok": finalStatus == "success" || finalStatus == "filtered"})
+	s.recordAppletRun(appCopy.ID, rec, true, aiUsed, nextSched)
+	return rec, finalStatus == "success" || finalStatus == "filtered"
 }
 
-func (s *Server) recordAppletRun(appletID string, rec AppletRunRecord, countRun bool, aiUsed bool) {
+// RunDueCalendarApplets evaluates all enabled calendar/lunar applets in their configured timezone
+// and fires any due reminder at most once per minute.
+func (s *Server) RunDueCalendarApplets(ctx context.Context, now time.Time) int {
+	type dueJob struct {
+		applet AppletDefinition
+		owner  StoredUser
+	}
+
+	s.mu.Lock()
+	s.ensureAutomationStateLocked()
+	if s.calendarLastMinute == nil {
+		s.calendarLastMinute = make(map[string]string)
+	}
+	svcMap := map[string]StoredService{}
+	for _, sv := range s.state.Services {
+		svcMap[sv.ID] = sv
+	}
+	jobs := make([]dueJob, 0)
+	for _, app := range s.state.Applets {
+		if !app.Enabled || !isCalendarTriggerBinding(app.Trigger) {
+			continue
+		}
+		sched, ok := parseCalendarScheduleFromConfig(app.Trigger.Config)
+		if !ok {
+			continue
+		}
+		wall := nowInTimezone(now, sched.Timezone)
+		minuteKey := wall.Format("2006-01-02T15:04")
+		if s.calendarLastMinute[app.ID] == minuteKey {
+			continue
+		}
+		if len(app.LastRunAt) >= 16 && app.LastRunAt[:16] == now.UTC().Format("2006-01-02T15:04") {
+			s.calendarLastMinute[app.ID] = minuteKey
+			continue
+		}
+		occs := computeNextCalendarOccurrences(sched, 1, now.Add(-30*time.Second))
+		if len(occs) > 0 && occs[0].ISOTime == minuteKey {
+			for _, u := range s.state.Users {
+				if u.ID == app.UserID {
+					s.calendarLastMinute[app.ID] = minuteKey
+					jobs = append(jobs, dueJob{applet: app, owner: u})
+					break
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	fired := 0
+	for _, job := range jobs {
+		if ctx.Err() != nil {
+			break
+		}
+		s.executeApplet(ctx, job.owner, job.applet, svcMap, "schedule", "", "", "normal", now)
+		fired++
+	}
+	return fired
+}
+
+func (s *Server) recordAppletRun(appletID string, rec AppletRunRecord, countRun bool, aiUsed bool, nextScheduledAt string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
@@ -2229,12 +2551,15 @@ func (s *Server) recordAppletRun(appletID string, rec AppletRunRecord, countRun 
 			}
 			s.state.Applets[i].LastRunAt = rec.CompletedAt
 			s.state.Applets[i].LastRunStatus = rec.Status
+			if nextScheduledAt != "" || isCalendarTriggerBinding(s.state.Applets[i].Trigger) {
+				s.state.Applets[i].NextScheduledAt = nextScheduledAt
+			}
 			break
 		}
 	}
 	s.state.AppletRuns = append([]AppletRunRecord{rec}, s.state.AppletRuns...)
-	if len(s.state.AppletRuns) > 150 {
-		s.state.AppletRuns = s.state.AppletRuns[:150]
+	if len(s.state.AppletRuns) > 200 {
+		s.state.AppletRuns = s.state.AppletRuns[:200]
 	}
 	_ = s.saveStateLocked()
 }

@@ -564,3 +564,64 @@ export function getTodayCalendarContext(now: Date = new Date()): Record<string, 
     festival: lunar.festivalZh || '无',
   };
 }
+
+export function toTimezoneWallParts(
+  date: Date,
+  timeZone?: string
+): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  minuteKey: string;
+} {
+  const tz = (timeZone || 'Asia/Shanghai').trim() || 'Asia/Shanghai';
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const parts = formatter.formatToParts(date);
+    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value || 0);
+    const year = get('year');
+    const month = get('month');
+    const day = get('day');
+    let hour = get('hour');
+    if (hour === 24) hour = 0;
+    const minute = get('minute');
+    return {
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      minuteKey: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    };
+  } catch {
+    const year = date.getFullYear();
+    const month = date.getMonth() + 1;
+    const day = date.getDate();
+    const hour = date.getHours();
+    const minute = date.getMinutes();
+    return {
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      minuteKey: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    };
+  }
+}
+
+export function toTimezoneWallDate(date: Date, timeZone?: string): Date {
+  const p = toTimezoneWallParts(date, timeZone);
+  return new Date(p.year, p.month - 1, p.day, p.hour, p.minute, date.getSeconds(), 0);
+}
+

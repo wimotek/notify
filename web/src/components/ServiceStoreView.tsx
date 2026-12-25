@@ -118,6 +118,8 @@ export function ServiceStoreView({
 
   // Inspect service modal
   const [inspectSvc, setInspectSvc] = useState<ServiceDefinition | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ServiceDefinition | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   // Submit custom service modal (Visual Form / Manifest JSON / AI Dev Prompt Studio)
   const [submitOpen, setSubmitOpen] = useState(false);
@@ -419,14 +421,19 @@ export function ServiceStoreView({
     }
   };
 
-  const handleDeleteService = async (svc: ServiceDefinition) => {
+  const handleConfirmDeleteService = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
     try {
-      await apiRequest(`/api/services/${svc.id}`, { method: 'DELETE' });
-      onNotify('info', isEn ? `Deleted "${svc.nameEn}"` : `已删除服务「${svc.nameZh}」`);
-      if (inspectSvc?.id === svc.id) setInspectSvc(null);
+      await apiRequest(`/api/services/${deleteTarget.id}`, { method: 'DELETE' });
+      onNotify('info', isEn ? `Deleted "${deleteTarget.nameEn}"` : `已删除服务「${deleteTarget.nameZh}」`);
+      if (inspectSvc?.id === deleteTarget.id) setInspectSvc(null);
+      setDeleteTarget(null);
       await onRefresh();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to delete service');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -739,7 +746,7 @@ export function ServiceStoreView({
                         </select>
                         <button
                           type="button"
-                          onClick={() => handleDeleteService(svc)}
+                          onClick={() => setDeleteTarget(svc)}
                           aria-label={`Delete ${svc.nameZh}`}
                           className="rounded-md border border-slate-200 p-1.5 text-slate-500 hover:border-rose-300 hover:text-rose-600 dark:border-slate-700 dark:text-slate-400"
                         >
@@ -767,7 +774,7 @@ export function ServiceStoreView({
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleDeleteService(svc)}
+                          onClick={() => setDeleteTarget(svc)}
                           aria-label={`Delete ${svc.nameZh}`}
                           className="rounded-md border border-slate-200 p-1.5 text-slate-500 hover:border-rose-300 hover:text-rose-600 dark:border-slate-700 dark:text-slate-400"
                         >
@@ -1372,6 +1379,59 @@ export function ServiceStoreView({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={isEn ? 'Confirm Delete Service' : '确认删除服务'}
+          data-testid="confirm-delete-service-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-[1px]"
+        >
+          <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+                  {isEn ? 'Delete Service?' : '确认删除服务？'}
+                </h3>
+                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  {isEn
+                    ? `Are you sure you want to delete "${deleteTarget.nameEn}"? Existing applets using it may fail to run.`
+                    : `确定要删除服务「${deleteTarget.nameZh}」吗？引用该服务的应用可能无法正常执行。`}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setDeleteTarget(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                {isEn ? 'Cancel' : '取消'}
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                data-testid="confirm-delete-service-btn"
+                onClick={handleConfirmDeleteService}
+                className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {deleting ? (isEn ? 'Deleting...' : '删除中...') : isEn ? 'Delete' : '确认删除'}
+              </button>
+            </div>
           </div>
         </div>
       )}
