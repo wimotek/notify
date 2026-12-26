@@ -337,9 +337,24 @@ func main() {
 		})
 	}
 
+	rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[notify] panic recovered on %s %s: %v", r.Method, r.URL.Path, rec)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"Internal server error"}`))
+			}
+		}()
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		mux.ServeHTTP(w, r)
+	})
+
 	var httpSrv *http.Server
 	if httpEnabled {
-		httpSrv = &http.Server{Addr: httpAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		httpSrv = &http.Server{Addr: httpAddr, Handler: rootHandler, ReadHeaderTimeout: 10 * time.Second}
 		go func() {
 			log.Printf("[notify] HTTP listening on %s", httpAddr)
 			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -352,7 +367,7 @@ func main() {
 
 	var httpsSrv *http.Server
 	if httpsEnabled {
-		httpsSrv = &http.Server{Addr: httpsAddr, Handler: mux, TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second}
+		httpsSrv = &http.Server{Addr: httpsAddr, Handler: rootHandler, TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second}
 		go func() {
 			log.Printf("[notify] HTTPS listening on %s", httpsAddr)
 			if err := httpsSrv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {

@@ -60,6 +60,8 @@ export function ChannelsView({
   const [isDefault, setIsDefault] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<NotificationChannel | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const activeSchema = getChannelSchema(type);
 
@@ -168,13 +170,18 @@ export function ChannelsView({
     }
   };
 
-  const handleDelete = async (ch: NotificationChannel) => {
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
     try {
-      await apiRequest(`/api/channels/${ch.id}`, { method: 'DELETE' });
-      onNotify('warning', isZh ? `已删除渠道「${ch.name}」` : `Deleted channel "${ch.name}"`);
+      await apiRequest(`/api/channels/${deleteTarget.id}`, { method: 'DELETE' });
+      onNotify('warning', isZh ? `已删除渠道「${deleteTarget.name}」` : `Deleted channel "${deleteTarget.name}"`);
+      setDeleteTarget(null);
       await onRefresh();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -341,7 +348,7 @@ export function ChannelsView({
                       {(ch.type !== 'smtp' || isPersonal) && (
                         <button
                           type="button"
-                          onClick={() => handleDelete(ch)}
+                          onClick={() => setDeleteTarget(ch)}
                           aria-label={`Delete ${ch.name}`}
                           className="rounded p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-600 dark:text-slate-400 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
                         >
@@ -550,6 +557,48 @@ export function ChannelsView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Channel Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="channel-delete-title"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !deleting) setDeleteTarget(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <h2 id="channel-delete-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              {isZh ? '确认删除通知渠道？' : 'Delete Notification Channel?'}
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              {isZh
+                ? `确定要删除渠道「${deleteTarget.name}」吗？删除后关联的自动化应用和路由规则将无法继续通过此渠道投递，且不可恢复。`
+                : `Are you sure you want to delete "${deleteTarget.name}"? Applets and routing rules referencing this channel will stop delivering through it.`}
+            </p>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                {t.common.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {deleting ? t.common.loading : isZh ? '确认删除' : 'Confirm Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}

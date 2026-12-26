@@ -284,13 +284,29 @@ func isPublicHTTPURL(raw string) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0" || host == "169.254.169.254" {
+	if u.User != nil {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	if host == "" ||
+		host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		host == "127.0.0.1" ||
+		host == "::1" ||
+		host == "0.0.0.0" ||
+		host == "169.254.169.254" {
 		return false
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
 			return false
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			if ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) || ip4[0] >= 224 {
+				return false
+			}
 		}
 	}
 	return true
@@ -2492,8 +2508,10 @@ func (s *Server) RunDueCalendarApplets(ctx context.Context, now time.Time) int {
 	for _, sv := range s.state.Services {
 		svcMap[sv.ID] = sv
 	}
+	activeIDs := make(map[string]bool, len(s.state.Applets))
 	jobs := make([]dueJob, 0)
 	for _, app := range s.state.Applets {
+		activeIDs[app.ID] = true
 		if !app.Enabled || !isCalendarTriggerBinding(app.Trigger) {
 			continue
 		}
@@ -2521,6 +2539,12 @@ func (s *Server) RunDueCalendarApplets(ctx context.Context, now time.Time) int {
 			}
 		}
 	}
+	for id := range s.calendarLastMinute {
+		if !activeIDs[id] {
+			delete(s.calendarLastMinute, id)
+		}
+	}
+	s.pruneEphemeralLocked(now)
 	s.mu.Unlock()
 
 	fired := 0

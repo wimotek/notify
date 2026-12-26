@@ -192,6 +192,41 @@ func (s *Server) RunScheduledBackup(ctx context.Context) (string, error) {
 	return path, err
 }
 
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (s *Server) pruneEphemeralLocked(now time.Time) {
+	for tok, sess := range s.sessions {
+		if now.After(sess.ExpiresAt) {
+			delete(s.sessions, tok)
+		}
+	}
+	for st, entry := range s.oauthStates {
+		if now.After(entry.ExpiresAt) {
+			delete(s.oauthStates, st)
+		}
+	}
+	for id, bind := range s.pendingBinds {
+		if now.After(bind.ExpiresAt) {
+			delete(s.pendingBinds, id)
+		}
+	}
+	for ip, bucket := range s.loginAttempts {
+		if now.After(bucket.ResetAt) {
+			delete(s.loginAttempts, ip)
+		}
+	}
+}
+
 func (s *Server) saveConfigLocked() error {
 	if err := os.MkdirAll(s.dataDir, 0o750); err != nil {
 		return err
@@ -200,7 +235,7 @@ func (s *Server) saveConfigLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.dataDir, "config.json"), raw, 0o600)
+	return writeFileAtomic(filepath.Join(s.dataDir, "config.json"), raw, 0o600)
 }
 
 func (s *Server) saveStateLocked() error {
@@ -211,7 +246,7 @@ func (s *Server) saveStateLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.dataDir, "state.json"), raw, 0o600)
+	return writeFileAtomic(filepath.Join(s.dataDir, "state.json"), raw, 0o600)
 }
 
 func (s *Server) loadStateLocked() {

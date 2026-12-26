@@ -103,23 +103,72 @@ export interface ManifestValidationResult {
   warnings: string[];
 }
 
+function isPrivateIpv4Octets(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+  return false;
+}
+
 export function isPublicHttpUrl(raw: string): boolean {
   try {
-    const u = new URL(raw);
+    const u = new URL(String(raw || '').trim());
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    const h = u.hostname.toLowerCase();
+    if (u.username || u.password) return false;
+
+    const h = u.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!h) return false;
     if (
       h === 'localhost' ||
-      h === '127.0.0.1' ||
-      h === '::1' ||
-      h === '0.0.0.0' ||
-      h === '169.254.169.254' ||
-      h.startsWith('10.') ||
-      h.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)
+      h.endsWith('.localhost') ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal') ||
+      h === 'metadata.google.internal'
     ) {
       return false;
     }
+
+    // IPv6 literals (URL.hostname preserves brackets in Node/browsers, strip them)
+    const bare = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
+    if (bare.includes(':')) {
+      if (bare === '::' || bare === '::1' || bare === '0:0:0:0:0:0:0:1' || bare === '0:0:0:0:0:0:0:0') {
+        return false;
+      }
+      // IPv6 unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+      if (/^(fc|fd|fe[89ab]|ff)/i.test(bare)) return false;
+      // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
+      if (bare.startsWith('::ffff:')) {
+        const tail = bare.slice(7);
+        const dotted = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tail);
+        if (dotted) {
+          return !isPrivateIpv4Octets(Number(dotted[1]), Number(dotted[2]));
+        }
+        const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(tail);
+        if (hexPair) {
+          const hi = parseInt(hexPair[1], 16);
+          const a = (hi >> 8) & 0xff;
+          const b = hi & 0xff;
+          return !isPrivateIpv4Octets(a, b);
+        }
+        return false;
+      }
+      return true;
+    }
+
+    // Standard dotted IPv4 literal
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+    if (v4) {
+      const octets = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+      if (octets.some((o) => o < 0 || o > 255)) return false;
+      return !isPrivateIpv4Octets(octets[0], octets[1]);
+    }
+
+    // Block raw numeric / hex integer IP representations (e.g. http://2130706433 or http://0x7f000001)
+    if (/^(0x[0-9a-f]+|\d+)$/i.test(bare)) return false;
+
     return true;
   } catch {
     return false;

@@ -115,8 +115,13 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	if !isAdminUser(actor) {
+		writeError(w, http.StatusForbidden, "Administrator privileges required")
 		return
 	}
 
@@ -974,6 +979,10 @@ func (s *Server) handleGroupsCollection(w http.ResponseWriter, r *http.Request) 
 	}
 	switch r.Method {
 	case http.MethodGet:
+		if !isAdminUser(actor) {
+			writeError(w, http.StatusForbidden, "Administrator privileges required")
+			return
+		}
 		s.mu.RLock()
 		out := make([]UserGroup, len(s.state.Groups))
 		for i, g := range s.state.Groups {
@@ -1130,6 +1139,10 @@ func (s *Server) handleUsersCollection(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
+		if !isAdminUser(actor) {
+			writeError(w, http.StatusForbidden, "Administrator privileges required")
+			return
+		}
 		s.mu.RLock()
 		out := make([]UserAccountDTO, 0, len(s.state.Users))
 		for _, u := range s.state.Users {
@@ -1464,8 +1477,13 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	if !isAdminUser(actor) {
+		writeError(w, http.StatusForbidden, "Administrator privileges required")
 		return
 	}
 	switch r.Method {
@@ -1478,11 +1496,6 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"system": sys, "backups": backups})
 	case http.MethodPut:
-		actor, _, _ := s.authenticateRequest(r, false)
-		if !isAdminUser(actor) {
-			writeError(w, http.StatusForbidden, "Administrator privileges required")
-			return
-		}
 		var req struct {
 			SiteTitle           *string           `json:"siteTitle"`
 			SiteSubtitle        *string           `json:"siteSubtitle"`
@@ -1592,8 +1605,13 @@ func (s *Server) handleSystemTestRedis(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	if !isAdminUser(actor) {
+		writeError(w, http.StatusForbidden, "Administrator privileges required")
 		return
 	}
 	var req setupRedisRequest
@@ -1627,8 +1645,13 @@ func (s *Server) handleSystemBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, _, ok := s.authenticateRequest(r, false); !ok {
+	actor, _, ok := s.authenticateRequest(r, false)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	if !isAdminUser(actor) {
+		writeError(w, http.StatusForbidden, "Administrator privileges required")
 		return
 	}
 	path, err := s.RunScheduledBackup(r.Context())

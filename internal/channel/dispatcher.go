@@ -20,7 +20,12 @@ import (
 	"time"
 )
 
-var httpClient = &http.Client{Timeout: 8 * time.Second}
+var httpClient = &http.Client{
+	Timeout: 8 * time.Second,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 type wecomTokenCacheEntry struct {
 	token     string
@@ -145,22 +150,38 @@ func sendWeComJSON(ctx context.Context, targetURL string, payload map[string]any
 	return checkWeComAPIError(raw)
 }
 
-// ValidatePublicURL blocks loopback, link-local, and private RFC1918 addresses to prevent SSRF.
+// ValidatePublicURL blocks loopback, link-local, CGNAT, and private addresses to prevent SSRF.
 func ValidatePublicURL(raw string) error {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return err
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return errors.New("only http and https schemes are allowed")
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "169.254.169.254" || strings.HasSuffix(host, ".internal") {
+	if u.User != nil {
+		return errors.New("embedded credentials in outbound URLs are blocked")
+	}
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	if host == "" ||
+		host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		host == "127.0.0.1" ||
+		host == "::1" ||
+		host == "0.0.0.0" ||
+		host == "169.254.169.254" {
 		return errors.New("loopback, metadata, and internal hosts are blocked")
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-			return errors.New("private IP targets are blocked")
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return errors.New("private or non-routable IP targets are blocked")
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			if ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) || ip4[0] >= 224 {
+				return errors.New("reserved or CGNAT IP targets are blocked")
+			}
 		}
 	}
 	return nil

@@ -57,6 +57,8 @@ export function WebPushPanel({
   const [sendingTest, setSendingTest] = useState(false);
   const [lastTrace, setLastTrace] = useState<DeliveryLog | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<WebPushSubscriptionRecord | null>(null);
+  const [removingDevice, setRemovingDevice] = useState(false);
 
   useEffect(() => {
     setEnv(getBrowserPushEnvironment());
@@ -137,7 +139,10 @@ export function WebPushPanel({
     }
   };
 
-  const handleRemoveDevice = async (sub: WebPushSubscriptionRecord) => {
+  const handleConfirmRemoveDevice = async () => {
+    if (!removeTarget) return;
+    const sub = removeTarget;
+    setRemovingDevice(true);
     try {
       if (currentEndpoint && sub.endpoint === currentEndpoint) {
         await unsubscribeCurrentBrowser().catch(() => null);
@@ -145,9 +150,12 @@ export function WebPushPanel({
       }
       await apiRequest(`/api/me/webpush/subscriptions/${sub.id}`, { method: 'DELETE' });
       onNotify('warning', isEn ? `Removed "${sub.deviceLabel}"` : `已移除设备「${sub.deviceLabel}」`);
+      setRemoveTarget(null);
       await onRefresh();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Remove failed');
+    } finally {
+      setRemovingDevice(false);
     }
   };
 
@@ -380,7 +388,7 @@ export function WebPushPanel({
                   </div>
                   <button
                     type="button"
-                    onClick={() => handleRemoveDevice(sub)}
+                    onClick={() => setRemoveTarget(sub)}
                     aria-label={`Remove ${sub.deviceLabel}`}
                     className="rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 shrink-0 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
                   >
@@ -515,6 +523,47 @@ export function WebPushPanel({
             >
               {isEn ? 'Got it' : '知道了'}
             </button>
+          </div>
+        </div>
+      )}
+
+      {removeTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="webpush-remove-title"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !removingDevice) setRemoveTarget(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <h3 id="webpush-remove-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              {isEn ? 'Remove Push Device?' : '确认移除推送设备？'}
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              {isEn
+                ? `Remove "${removeTarget.deviceLabel}" (${removeTarget.browser})? This device will stop receiving Web Push notifications until re-subscribed.`
+                : `确定要移除设备「${removeTarget.deviceLabel}」（${removeTarget.browser}）吗？移除后该设备将不再收到 Web Push 推送，如需恢复需重新订阅。`}
+            </p>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={removingDevice}
+                onClick={() => setRemoveTarget(null)}
+                className="rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                {isEn ? 'Cancel' : '取消'}
+              </button>
+              <button
+                type="button"
+                disabled={removingDevice}
+                onClick={handleConfirmRemoveDevice}
+                className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {removingDevice ? (isEn ? 'Removing...' : '移除中...') : isEn ? 'Confirm Remove' : '确认移除'}
+              </button>
+            </div>
           </div>
         </div>
       )}

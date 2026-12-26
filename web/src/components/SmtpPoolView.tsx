@@ -171,6 +171,8 @@ export function SmtpPoolView({
   const [maxRetries, setMaxRetries] = useState('2');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deleteRelayTarget, setDeleteRelayTarget] = useState<SmtpRelay | null>(null);
+  const [deletingRelay, setDeletingRelay] = useState(false);
 
   // Edit relay & quota modal state
   const [editingRelay, setEditingRelay] = useState<SmtpRelay | null>(null);
@@ -430,13 +432,21 @@ export function SmtpPoolView({
     }
   };
 
-  const handleDelete = async (relay: SmtpRelay) => {
+  const handleConfirmDeleteRelay = async () => {
+    if (!deleteRelayTarget) return;
+    setDeletingRelay(true);
     try {
-      await apiRequest(`/api/smtp/${relay.id}`, { method: 'DELETE' });
-      onNotify('warning', `Removed SMTP relay "${relay.name}"`);
+      await apiRequest(`/api/smtp/${deleteRelayTarget.id}`, { method: 'DELETE' });
+      onNotify(
+        'warning',
+        isEn ? `Removed SMTP relay "${deleteRelayTarget.name}"` : `已移除 SMTP 中继「${deleteRelayTarget.name}」`
+      );
+      setDeleteRelayTarget(null);
       await onRefresh();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeletingRelay(false);
     }
   };
 
@@ -936,7 +946,7 @@ export function SmtpPoolView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleDelete(relay)}
+                        onClick={() => setDeleteRelayTarget(relay)}
                         aria-label={`Delete ${relay.name}`}
                         className="rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
                       >
@@ -2303,6 +2313,48 @@ export function SmtpPoolView({
                 className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
               >
                 {queueBatchBusy ? t.common.loading : isEn ? 'Confirm Delete' : '确认删除'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete SMTP Relay Confirmation Modal */}
+      {deleteRelayTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="smtp-relay-delete-title"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !deletingRelay) setDeleteRelayTarget(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <h2 id="smtp-relay-delete-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              {isEn ? 'Delete SMTP Relay?' : '确认删除 SMTP 中继节点？'}
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              {isEn
+                ? `Are you sure you want to permanently remove "${deleteRelayTarget.name}" (${deleteRelayTarget.host})? Mail routing will immediately fail over to remaining relays.`
+                : `确定要删除中继节点「${deleteRelayTarget.name}」（${deleteRelayTarget.host}）吗？删除后邮件发送将立即切换至剩余节点，此操作不可撤销。`}
+            </p>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingRelay}
+                onClick={() => setDeleteRelayTarget(null)}
+                className="rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                {t.common.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={deletingRelay}
+                onClick={handleConfirmDeleteRelay}
+                className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {deletingRelay ? t.common.loading : isEn ? 'Confirm Delete' : '确认删除'}
               </button>
             </div>
           </div>
